@@ -3,8 +3,12 @@
 # 收集 Theos 产物，按「真实存在的架构」切成单个 dylib。
 #
 # 用法：
-#   bash scripts/collect-artifacts.sh IOSAppProxy        # 完整版
-#   bash scripts/collect-artifacts.sh IOSAppProxy-safe   # 安全模式
+#   bash scripts/collect-artifacts.sh IOSAppProxy              # 完整版，版本号取自 control
+#   bash scripts/collect-artifacts.sh IOSAppProxy-safe         # 安全模式
+#   bash scripts/collect-artifacts.sh IOSAppProxy 1.6.1        # 手动指定版本
+#
+# 产物名带版本：IOSAppProxy-1.6.1-arm64e.dylib
+# 这样下载下来一堆包也不会分不清哪个是哪个版本。
 #
 # 关键点：find 必须排除 .dSYM。
 # Theos 会在 .theos/obj/<arch>/IOSAppProxy.dylib.dSYM/Contents/Resources/DWARF/
@@ -15,9 +19,18 @@
 set -euo pipefail
 
 PREFIX="${1:-IOSAppProxy}"
-OUT="out"
 
+# 版本号：优先命令行第二个参数，否则从 control 里读，再不行用 dev
+VERSION="${2:-}"
+if [ -z "$VERSION" ] && [ -f control ]; then
+  VERSION="$(grep -m1 '^Version:' control | awk '{print $2}' | tr -d '\r')"
+fi
+[ -n "$VERSION" ] || VERSION="dev"
+
+OUT="out"
 mkdir -p "$OUT"
+
+echo "版本：$VERSION"
 
 LIST="$(mktemp)"
 # -prune 掉 .dSYM 整棵子树，只留真正的二进制
@@ -40,12 +53,14 @@ while IFS= read -r -d '' f; do
   if [ "$count" -gt 1 ]; then
     # fat：按架构拆开，文件名直接对应架构
     for a in $archs; do
-      lipo -thin "$a" "$f" -output "$OUT/${PREFIX}-$a.dylib"
+      lipo -thin "$a" "$f" -output "$OUT/${PREFIX}-${VERSION}-$a.dylib"
     done
   else
     # 已经是单架构（Theos 的中间产物就是这种），直接改名复制
-    cp "$f" "$OUT/${PREFIX}-${archs}.dylib"
+    cp "$f" "$OUT/${PREFIX}-${VERSION}-${archs}.dylib"
   fi
 done < "$LIST"
 
 rm -f "$LIST"
+
+ls -1 "$OUT"/*.dylib 2>/dev/null || true

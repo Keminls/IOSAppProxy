@@ -35,6 +35,7 @@
 #import "YTPHookConfig.h"
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
+#import "YTPNotifier.h"
 #import "YTPRuntime.h"
 #import "YTPTunnel.h"
 
@@ -57,7 +58,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.6.0"
+#define YTP_VERSION "1.6.1"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -1098,6 +1099,27 @@ static void ytp_install_body(void) {
         }
 
         YTPLogLine("bg: 引擎=%s", YTPHookSummary().UTF8String ?: "?");
+
+        // 装完就给一次明确反馈：生效了还是没生效，不用再翻日志猜。
+        // 延后 1.5 秒再提示，等首屏视图树建好，toast 才挂得上去。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            ytp_hook_config c;
+            YTPHookConfigSnapshot(&c);
+            if (c.enabled && c.scope > YTP_SCOPE_OFF) {
+                BOOL mounted = gViaGot ? (gPatched > 0) : (orig_connect != NULL);
+                if (mounted) {
+                    NSString *srv = [NSString stringWithFormat:@"%@ %s:%u · %d 处",
+                                     c.type == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
+                                     c.host, (unsigned int)c.port, gPatched];
+                    YTPNotifyTweakReady(srv);
+                } else {
+                    YTPNotifyTweakDisabled(@"hook 没挂上，代理不会生效");
+                }
+            } else if (c.ready) {
+                YTPNotifyTweakDisabled(@"代理开关是关的");
+            }
+        });
 
         // 后续新加载的框架（Cronet / WebKit 等）补扫几次。
         // 不用 _dyld_register_func_for_add_image：那玩意在 dyld 持有锁的时候

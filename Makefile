@@ -16,6 +16,7 @@ IOSAppProxy_FILES = Tweak.xm \
                     YTPHookConfig.m \
                     YTPTunnel.m \
                     YTPLocalProxy.m \
+                    YTPNotifier.m \
                     YTPLog.m \
                     YTPGestureController.m \
                     YTProxySettingsViewController.m
@@ -26,7 +27,7 @@ IOSAppProxy_CFLAGS = -fobjc-arc \
                      -Wno-deprecated-declarations \
                      -Wno-error
 
-IOSAppProxy_FRAMEWORKS = UIKit Foundation QuartzCore
+IOSAppProxy_FRAMEWORKS = UIKit Foundation QuartzCore UserNotifications
 
 # 安全模式：完全不 hook，只加载设置界面。
 # 用来二分定位闪退——安全模式也闪退，就说明问题在注入 / 签名，不在代码。

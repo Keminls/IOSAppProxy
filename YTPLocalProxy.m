@@ -30,9 +30,23 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-#define YTP_LP_HEAD_MAX   8192      // 请求头最多收这么多字节
+#define YTP_LP_HEAD_MAX   8192      // 首包最多收这么多字节
 #define YTP_LP_RELAY_BUF  16384     // 转发缓冲
 #define YTP_LP_MAX_ACTIVE 96        // 同时接管的连接上限，超了就直连（别开线程开爆）
+
+// App 一连上就发数据的话，几百毫秒内就能拿到。
+// 但 CFNetwork 会「预连接」系统代理：先把 TCP 建好放着，真正发请求可能是几十秒后。
+// 所以等首字节给足时间 —— 之前只给 4 秒，超时后就把连接原样放给了本机代理，
+// 之后的请求全走 VPN，日志里一条 lp: 都没有，看起来就像「接管没生效」。
+#define YTP_LP_FIRST_WAIT 180       // 等 App 发第一字节：最多 3 分钟
+
+#pragma mark - 任务结构
+
+typedef struct {
+    int                peer;    // socketpair 里我们这一端
+    struct sockaddr_in origin;  // App 原本要连的本机代理端口（fail-open 用）
+    ytp_hook_config    cfg;
+} ytp_lp_job;
 
 #pragma mark - 计数与熔断
 
@@ -41,7 +55,7 @@ static int             gLpActive     = 0;
 static int             gLpTotal      = 0;
 static int             gLpFailStreak = 0;
 static time_t          gLpCoolUntil  = 0;
-static int             gLpLogLeft    = 40;
+static int             gLpLogLeft    = 80;
 
 int YTPLocalProxyActiveCount(void) {
     pthread_mutex_lock(&gLpLock);
@@ -91,6 +105,12 @@ static void ytp_lp_note(BOOL success) {
         gLpFailStreak = 0;
         gLpCoolUntil  = time(NULL) + 60;
     }
+    pthread_mutex_unlock(&gLpLock);
+}
+
+static void ytp_lp_finish(void) {
+    pthread_mutex_lock(&gLpLock);
+    if (gLpActive > 0) gLpActive--;
     pthread_mutex_unlock(&gLpLock);
 }
 
@@ -181,50 +201,145 @@ static BOOL ytp_lp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in 
     return YES;
 }
 
-#pragma mark - 读请求头
+#pragma mark - 带缓冲的读
 
-/// 读到请求头结束（\r\n\r\n）或明显不是 HTTP（首字节不是大写字母）或超时。
-/// 返回读到的字节数，0 表示对端直接关了 / 没数据。
-static size_t ytp_lp_read_head(int fd, char *buf, size_t cap, int timeoutSec) {
+// 首包可能一次读全，也可能分段到达。用一个带偏移的缓冲统一处理。
+typedef struct {
+    int     fd;
+    char   *buf;
+    size_t  len;    // buf 里有效字节数
+    size_t  off;    // 已经消费掉多少
+} ytp_lp_src;
+
+/// 保证从 off 起至少有 need 字节。0 = 成功，-1 = 对端关闭/出错，-2 = 超时
+static int ytp_lp_src_fill(ytp_lp_src *s, size_t need, int timeoutSec) {
+    while ((s->len - s->off) < need) {
+        if (s->off > 0) {
+            memmove(s->buf, s->buf + s->off, s->len - s->off);
+            s->len -= s->off;
+            s->off  = 0;
+        }
+        if (s->len >= YTP_LP_HEAD_MAX) return -1;
+
+        struct pollfd pf = { .fd = s->fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pf, 1, timeoutSec * 1000);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) return -2;
+
+        ssize_t n = read(s->fd, s->buf + s->len, YTP_LP_HEAD_MAX - s->len);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) return -1;
+        s->len += (size_t)n;
+    }
+    return 0;
+}
+
+static unsigned char *ytp_lp_src_ptr(ytp_lp_src *s) {
+    return (unsigned char *)s->buf + s->off;
+}
+
+/// 等第一个字节，读到之后继续收到请求头结束。
+/// why：0 = 对端立刻关掉（一个字节都没读到），1 = 读到内容，2 = 首字节超时，3 = 非 HTTP 首字节
+static size_t ytp_lp_read_head(int fd, char *buf, size_t cap,
+                               int firstTimeoutSec, int restTimeoutSec, int *why) {
     size_t len = 0;
-    time_t deadline = time(NULL) + timeoutSec;
+    *why = 0;
     buf[0] = '\0';
 
+    // 1) 等第一个字节（可以等很久，见 YTP_LP_FIRST_WAIT 的注释）
+    struct pollfd pf = { .fd = fd, .events = POLLIN, .revents = 0 };
+    int pr = poll(&pf, 1, firstTimeoutSec * 1000);
+    if (pr < 0 && errno == EINTR) pr = 0;
+    if (pr <= 0) { *why = 2; return 0; }
+
+    ssize_t n = read(fd, buf, cap - 1);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) { *why = 2; return 0; }
+    if (n <= 0) { *why = 0; return 0; }
+
+    len = (size_t)n;
+    buf[len] = '\0';
+
+    // 首字节不是大写字母：SOCKS5 二进制握手 / 其它私有协议
+    if (buf[0] < 'A' || buf[0] > 'Z') { *why = 3; return len; }
+    if (memmem(buf, len, "\r\n\r\n", 4)) { *why = 1; return len; }
+
+    // 2) 收完整个请求头
+    time_t deadline = time(NULL) + restTimeoutSec;
     while (len + 1 < cap) {
         int remain = (int)(deadline - time(NULL));
         if (remain <= 0) break;
 
-        struct pollfd pf = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pf, 1, remain * 1000);
+        pf.fd = fd; pf.events = POLLIN; pf.revents = 0;
+        pr = poll(&pf, 1, remain * 1000);
         if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) break;
 
-        ssize_t n = read(fd, buf + len, cap - 1 - len);
-        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (n <= 0) break;
+        ssize_t m = read(fd, buf + len, cap - 1 - len);
+        if (m < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (m <= 0) break;
 
         size_t before = len;
-        len += (size_t)n;
+        len += (size_t)m;
         buf[len] = '\0';
-
-        // 首字节都不是大写字母：SOCKS5 二进制握手 / 其它私有协议，别等了
-        if (before == 0 && (buf[0] < 'A' || buf[0] > 'Z')) break;
-
         size_t from = (before >= 3) ? before - 3 : 0;
-        if (memmem(buf + from, len - from, "\r\n\r\n", 4) != NULL) break;
+        if (memmem(buf + from, len - from, "\r\n\r\n", 4)) break;
     }
+
+    *why = 1;
     return len;
 }
 
-#pragma mark - 解析请求头
+#pragma mark - 连上游代理
+
+/// 连上配置里的代理并握手到 host:port。成功返回可用 fd，失败返回 -1（内部已写日志）
+static int ytp_lp_open_upstream(const ytp_lp_job *job, const char *host, uint16_t port) {
+    struct sockaddr_in paddr;
+    if (!ytp_lp_resolve_proxy(&job->cfg, &paddr)) {
+        ytp_lp_log("代理地址解析失败 host=%s", job->cfg.host);
+        return -1;
+    }
+
+    int up = socket(AF_INET, SOCK_STREAM, 0);
+    if (up < 0) return -1;
+    ytp_lp_nosigpipe(up);
+
+    if (ytp_lp_connect_timed(up, (struct sockaddr *)&paddr, sizeof(paddr), 5) != 0) {
+        ytp_lp_log("连代理 %s:%u 失败（%s）",
+                   job->cfg.host, (unsigned)job->cfg.port, strerror(errno));
+        close(up);
+        return -1;
+    }
+
+    // 握手必须带超时：代理通了但不回应答时，不带超时就是转发线程永久卡死。
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(up, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    BOOL ok = YTPHandshakeC(up, job->cfg.type, host, port, job->cfg.user, job->cfg.pass);
+
+    struct timeval none = { 0, 0 };
+    setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
+    setsockopt(up, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none));
+
+    if (!ok) {
+        ytp_lp_log("%s:%u 握手失败（%s 代理 %s:%u）", host, (unsigned)port,
+                   job->cfg.type == YTPProxyTypeHTTP ? "HTTP" : "SOCKS5",
+                   job->cfg.host, (unsigned)job->cfg.port);
+        close(up);
+        return -1;
+    }
+    return up;
+}
+
+#pragma mark - 解析 HTTP 代理请求
 
 /// 返回 YES 表示这是一个「代理请求」，host/port 已填好。
 /// *isConnect = YES 表示 CONNECT 隧道（HTTPS 走这条）；
 /// 否则是绝对 URI 的普通 HTTP 请求，*rewrite 里是改写后的 origin-form 请求。
-static BOOL ytp_lp_parse(const char *head, size_t len,
-                         char *host, size_t hostCap, uint16_t *port,
-                         char **rewrite, size_t *rewriteLen,
-                         BOOL *isConnect) {
+static BOOL ytp_lp_parse_http(const char *head, size_t len,
+                              char *host, size_t hostCap, uint16_t *port,
+                              char **rewrite, size_t *rewriteLen,
+                              BOOL *isConnect) {
     *rewrite    = NULL;
     *rewriteLen = 0;
     *isConnect  = NO;
@@ -274,7 +389,6 @@ static BOOL ytp_lp_parse(const char *head, size_t len,
             if (!le) break;
             size_t ll = (size_t)(le - p);
             BOOL skip = NO;
-            if (ll == 0) skip = NO;                              // 结尾空行，保留
             if (ll >= 17 && strncasecmp(p, "Proxy-Connection:", 17) == 0)    skip = YES;
             if (ll >= 20 && strncasecmp(p, "Proxy-Authorization:", 20) == 0) skip = YES;
             if (!skip && (size_t)n + ll + 2 < len + 64) {
@@ -305,9 +419,11 @@ static BOOL ytp_lp_parse(const char *head, size_t len,
 
 #pragma mark - 双向转发
 
-static void ytp_lp_relay(int a, int b) {
+static void ytp_lp_relay(int a, int b, unsigned long long *a2b, unsigned long long *b2a) {
     char buf[YTP_LP_RELAY_BUF];
     int aAlive = 1, bAlive = 1;
+    *a2b = 0;
+    *b2a = 0;
 
     while (aAlive || bAlive) {
         struct pollfd pf[2];
@@ -325,6 +441,7 @@ static void ytp_lp_relay(int a, int b) {
             ssize_t r = read(a, buf, sizeof(buf));
             if (r > 0) {
                 if (ytp_lp_write_all(b, buf, (size_t)r) < 0) break;
+                *a2b += (unsigned long long)r;
             } else if (r == 0) {
                 aAlive = 0;
                 shutdown(b, SHUT_WR);
@@ -338,6 +455,7 @@ static void ytp_lp_relay(int a, int b) {
             ssize_t r = read(b, buf, sizeof(buf));
             if (r > 0) {
                 if (ytp_lp_write_all(a, buf, (size_t)r) < 0) break;
+                *b2a += (unsigned long long)r;
             } else if (r == 0) {
                 bAlive = 0;
                 shutdown(a, SHUT_WR);
@@ -352,38 +470,116 @@ static void ytp_lp_relay(int a, int b) {
     close(b);
 }
 
-#pragma mark - 任务
-
-typedef struct {
-    int               peer;     // socketpair 里我们这一端
-    struct sockaddr_in origin;  // App 原本要连的本机代理端口（fail-open 用）
-    ytp_hook_config   cfg;
-} ytp_lp_job;
+#pragma mark - 兜底：原样交给本机代理
 
 /// 把已经读到的字节原样发给本机代理，之后裸转发。
-/// 这就是「接管失败也不能让 App 上不了网」的兜底。
-static void ytp_lp_passthrough(ytp_lp_job *job, int peer, const char *head, size_t headLen) {
+/// 接管失败也绝不能让 App 断网：这条路就是原来那条（走 VPN）的通道。
+static void ytp_lp_passthrough(const ytp_lp_job *job, int peer,
+                               const char *head, size_t headLen, const char *reason) {
     int direct = socket(AF_INET, SOCK_STREAM, 0);
     if (direct < 0) { close(peer); return; }
 
     ytp_lp_nosigpipe(direct);
     if (ytp_lp_connect_timed(direct, (struct sockaddr *)&job->origin,
                              sizeof(job->origin), 5) != 0) {
-        ytp_lp_log("回落失败：连不上本机代理 %s（%s）",
-                   inet_ntoa(job->origin.sin_addr), strerror(errno));
+        ytp_lp_log("回落失败：连不上本机代理 %s:%u（%s），关闭连接",
+                   inet_ntoa(job->origin.sin_addr),
+                   (unsigned)ntohs(job->origin.sin_port), strerror(errno));
         close(direct);
         close(peer);
         return;
     }
-    if (headLen > 0) ytp_lp_write_all(direct, head, headLen);
-    ytp_lp_relay(peer, direct);
+
+    if (headLen > 0 && ytp_lp_write_all(direct, head, headLen) < 0) {
+        close(direct);
+        close(peer);
+        return;
+    }
+
+    unsigned long long a2b = 0, b2a = 0;
+    ytp_lp_relay(peer, direct, &a2b, &b2a);
+    ytp_lp_log("原样转发结束（%s），App→本机 %llu 字节，本机→App %llu 字节",
+               reason ? reason : "?", a2b, b2a);
 }
 
-static void ytp_lp_finish(void) {
-    pthread_mutex_lock(&gLpLock);
-    if (gLpActive > 0) gLpActive--;
-    pthread_mutex_unlock(&gLpLock);
+#pragma mark - SOCKS5 客户端（App 把本机端口当 SOCKS5 用时）
+
+/// 成功返回已完成握手的上游 fd（并且已经回好应答）；失败返回 -1
+static int ytp_lp_socks5_server(const ytp_lp_job *job, int peer,
+                                char *head, size_t headLen,
+                                char *host, size_t hostCap, uint16_t *port) {
+    ytp_lp_src src = { peer, head, headLen, 0 };
+
+    // 问候：05 NMETHODS METHODS...
+    if (ytp_lp_src_fill(&src, 2, 5) != 0) return -1;
+    unsigned char *p = ytp_lp_src_ptr(&src);
+    size_t nm = p[1];
+    if (ytp_lp_src_fill(&src, 2 + nm, 5) != 0) return -1;
+
+    static const char kNoAuth[] = { 0x05, 0x00 };
+    if (ytp_lp_write_all(peer, kNoAuth, sizeof(kNoAuth)) < 0) return -1;
+    src.off += 2 + nm;
+
+    // 请求：05 CMD RSV ATYP DST.ADDR DST.PORT
+    if (ytp_lp_src_fill(&src, 4, 5) != 0) return -1;
+    p = ytp_lp_src_ptr(&src);
+    unsigned char cmd  = p[1];
+    unsigned char atyp = p[3];
+    src.off += 4;
+
+    char target[256] = {0};
+    if (atyp == 0x01) {                     // IPv4
+        if (ytp_lp_src_fill(&src, 4, 5) != 0) return -1;
+        p = ytp_lp_src_ptr(&src);
+        if (!inet_ntop(AF_INET, p, target, sizeof(target))) return -1;
+        src.off += 4;
+    } else if (atyp == 0x03) {              // 域名
+        if (ytp_lp_src_fill(&src, 1, 5) != 0) return -1;
+        p = ytp_lp_src_ptr(&src);
+        size_t dl = p[0];
+        src.off += 1;
+        if (dl == 0 || dl >= sizeof(target)) return -1;
+        if (ytp_lp_src_fill(&src, dl, 5) != 0) return -1;
+        p = ytp_lp_src_ptr(&src);
+        memcpy(target, p, dl);
+        target[dl] = '\0';
+        src.off += dl;
+    } else {
+        static const char kBad[] = { 0x05, 0x08, 0x00, 0x01, 0,0,0,0, 0,0 };
+        ytp_lp_write_all(peer, kBad, sizeof(kBad));
+        return -1;
+    }
+
+    if (ytp_lp_src_fill(&src, 2, 5) != 0) return -1;
+    p = ytp_lp_src_ptr(&src);
+    uint16_t tp = (uint16_t)((p[0] << 8) | p[1]);
+    src.off += 2;
+
+    if (cmd != 0x01) {                      // 只支持 CONNECT
+        static const char kNoCmd[] = { 0x05, 0x07, 0x00, 0x01, 0,0,0,0, 0,0 };
+        ytp_lp_write_all(peer, kNoCmd, sizeof(kNoCmd));
+        return -1;
+    }
+
+    snprintf(host, hostCap, "%s", target);
+    *port = tp;
+
+    int up = ytp_lp_open_upstream(job, target, tp);
+    if (up < 0) {
+        static const char kFail[] = { 0x05, 0x05, 0x00, 0x01, 0,0,0,0, 0,0 };
+        ytp_lp_write_all(peer, kFail, sizeof(kFail));
+        return -1;
+    }
+
+    static const char kOK[] = { 0x05, 0x00, 0x00, 0x01, 0,0,0,0, 0,0 };
+    if (ytp_lp_write_all(peer, kOK, sizeof(kOK)) < 0) {
+        close(up);
+        return -1;
+    }
+    return up;
 }
+
+#pragma mark - 线程主体
 
 static void *ytp_lp_main(void *arg) {
     ytp_lp_job *job = (ytp_lp_job *)arg;
@@ -393,59 +589,67 @@ static void *ytp_lp_main(void *arg) {
     // 否则自己连代理会被自己的 hook 再拦一次。
     YTPSetBypassHook(YES);
 
-    char head[YTP_LP_HEAD_MAX];
-    size_t headLen = ytp_lp_read_head(peer, head, sizeof(head), 4);
+    char   head[YTP_LP_HEAD_MAX];
+    int    why = 0;
+    size_t headLen = ytp_lp_read_head(peer, head, sizeof(head),
+                                      YTP_LP_FIRST_WAIT, 4, &why);
 
-    char     host[256] = {0};
-    uint16_t port      = 0;
-    char    *rewrite   = NULL;
-    size_t   rewriteLen = 0;
-    BOOL     isConnect  = NO;
+    if (headLen == 0) {
+        if (why == 0) {
+            ytp_lp_log("App 连上就关掉了（没发数据）");
+            close(peer);
+        } else {
+            ytp_lp_log("等 %d 秒 App 没发任何数据，原样转发", YTP_LP_FIRST_WAIT);
+            ytp_lp_passthrough(job, peer, head, 0, "空闲连接");
+        }
+        ytp_lp_finish();
+        free(job);
+        return NULL;
+    }
 
-    BOOL parsed = NO;
-    if (headLen > 0 && !ytp_lp_cooling()) {
-        parsed = ytp_lp_parse(head, headLen, host, sizeof(host), &port,
-                              &rewrite, &rewriteLen, &isConnect);
+    ytp_lp_log("收到 %zu 字节（首行 %.50s）", headLen,
+               (head[0] >= 'A' && head[0] <= 'Z') ? head : "(二进制首包)");
+
+    BOOL isSocks = ((unsigned char)head[0] == 0x05);
+
+    // ---- SOCKS5 客户端 ----
+    if (isSocks) {
+        char     host[256] = {0};
+        uint16_t port      = 0;
+        int up = ytp_lp_socks5_server(job, peer, head, headLen, host, sizeof(host), &port);
+        if (up >= 0) {
+            ytp_lp_note(YES);
+            ytp_lp_log("接管 SOCKS5 %s:%u → %s:%u", host, (unsigned)port,
+                       job->cfg.host, (unsigned)job->cfg.port);
+            unsigned long long a2b = 0, b2a = 0;
+            ytp_lp_relay(peer, up, &a2b, &b2a);
+            ytp_lp_log("SOCKS5 转发结束，App→代理 %llu，代理→App %llu", a2b, b2a);
+        } else {
+            ytp_lp_note(NO);
+            ytp_lp_log("SOCKS5 接管失败，原样转发");
+            ytp_lp_passthrough(job, peer, head, headLen, "SOCKS5 失败");
+        }
+        ytp_lp_finish();
+        free(job);
+        return NULL;
+    }
+
+    // ---- HTTP 代理（绝大多数情况）----
+    char    host[256] = {0};
+    uint16_t port     = 0;
+    char   *rewrite   = NULL;
+    size_t  rewriteLen = 0;
+    BOOL    isConnect  = NO;
+    BOOL    parsed     = NO;
+
+    if (!ytp_lp_cooling()) {
+        parsed = ytp_lp_parse_http(head, headLen, host, sizeof(host), &port,
+                                   &rewrite, &rewriteLen, &isConnect);
     }
 
     if (parsed) {
-        struct sockaddr_in paddr;
-        int up = -1;
-        BOOL ok = NO;
-
-        if (ytp_lp_resolve_proxy(&job->cfg, &paddr)) {
-            up = socket(AF_INET, SOCK_STREAM, 0);
-            if (up >= 0) {
-                ytp_lp_nosigpipe(up);
-                if (ytp_lp_connect_timed(up, (struct sockaddr *)&paddr,
-                                         sizeof(paddr), 5) == 0) {
-                    // 握手必须带超时：代理通了但不回 SOCKS5 应答时，
-                    // 不带超时就是整个转发线程卡死，App 那边无限等待。
-                    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
-                    setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-                    setsockopt(up, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-                    ok = YTPHandshakeC(up, job->cfg.type, host, port,
-                                       job->cfg.user, job->cfg.pass);
-
-                    struct timeval none = { 0, 0 };
-                    setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
-                    setsockopt(up, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none));
-
-                    if (!ok) ytp_lp_log("%s:%u 握手失败（%s 代理 %s:%u）",
-                                       host, (unsigned)port,
-                                       job->cfg.type == YTPProxyTypeHTTP ? "HTTP" : "SOCKS5",
-                                       job->cfg.host, (unsigned)job->cfg.port);
-                } else {
-                    ytp_lp_log("连代理 %s:%u 失败（%s）",
-                               job->cfg.host, (unsigned)job->cfg.port, strerror(errno));
-                }
-            }
-        } else {
-            ytp_lp_log("代理地址解析失败 host=%s", job->cfg.host);
-        }
-
-        if (ok) {
+        int up = ytp_lp_open_upstream(job, host, port);
+        if (up >= 0) {
             ytp_lp_note(YES);
 
             if (isConnect) {
@@ -453,14 +657,16 @@ static void *ytp_lp_main(void *arg) {
                     "HTTP/1.1 200 Connection Established\r\n"
                     "Proxy-Agent: IOSAppProxy\r\n\r\n";
                 if (ytp_lp_write_all(peer, kOK, sizeof(kOK) - 1) < 0) {
-                    close(up); close(peer); free(rewrite); ytp_lp_finish(); free(job);
+                    close(up); close(peer); free(rewrite);
+                    ytp_lp_finish(); free(job);
                     return NULL;
                 }
                 ytp_lp_log("接管 CONNECT %s:%u → %s:%u", host, (unsigned)port,
                            job->cfg.host, (unsigned)job->cfg.port);
             } else {
                 if (rewrite && rewriteLen > 0 && ytp_lp_write_all(up, rewrite, rewriteLen) < 0) {
-                    close(up); close(peer); free(rewrite); ytp_lp_finish(); free(job);
+                    close(up); close(peer); free(rewrite);
+                    ytp_lp_finish(); free(job);
                     return NULL;
                 }
                 ytp_lp_log("接管 HTTP %s:%u → %s:%u", host, (unsigned)port,
@@ -468,28 +674,20 @@ static void *ytp_lp_main(void *arg) {
             }
 
             free(rewrite);
-            ytp_lp_relay(peer, up);
+            unsigned long long a2b = 0, b2a = 0;
+            ytp_lp_relay(peer, up, &a2b, &b2a);
+            ytp_lp_log("转发结束，App→代理 %llu，代理→App %llu", a2b, b2a);
             ytp_lp_finish();
             free(job);
             return NULL;
         }
-
-        // 走到这里说明代理这条路不通：把连接还给本机代理
-        if (up >= 0) close(up);
         ytp_lp_note(NO);
+    } else {
+        ytp_lp_log("不是 HTTP 代理请求，原样转发");
     }
 
     free(rewrite);
-    // 没读到任何字节（比如 App 只是开着连接不发话）也照样接通，
-    // 不能直接 close —— 那等于凭空给 App 一个 EOF。
-    if (headLen == 0) {
-        ytp_lp_passthrough(job, peer, head, 0);
-    } else {
-        if (!parsed) ytp_lp_log("不是代理请求（首行 %.40s），原样转发",
-                               head[0] >= 'A' && head[0] <= 'Z' ? head : "(二进制)");
-        ytp_lp_passthrough(job, peer, head, headLen);
-    }
-
+    ytp_lp_passthrough(job, peer, head, headLen, parsed ? "代理不通" : "非代理请求");
     ytp_lp_finish();
     free(job);
     return NULL;
@@ -500,6 +698,7 @@ static void *ytp_lp_main(void *arg) {
 int YTPLocalProxyTakeover(int fd, const struct sockaddr *addr, const ytp_hook_config *cfg) {
     if (fd < 0 || !addr || !cfg) return -1;
     if (!cfg->ready || !cfg->enabled || cfg->scope <= YTP_SCOPE_OFF) return -1;
+    if (addr->sa_family != AF_INET) return -1;
 
     pthread_mutex_lock(&gLpLock);
     BOOL tooMany = (gLpActive >= YTP_LP_MAX_ACTIVE);

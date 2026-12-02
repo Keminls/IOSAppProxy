@@ -1,0 +1,26 @@
+//
+//  YTPNotifier.h
+//  「插件已启用」提醒。
+//
+//  为什么要这个：注入式插件最大的问题是「静默」—— 装上以后你不知道它到底
+//  生效了没有，只能靠翻日志。这里在 hook 装好、代理开启时主动提醒一次。
+//
+//  优先级：
+//    1) 系统通知（横幅，能在通知中心留档）—— 宿主 App 已经给过通知权限时用
+//    2) 屏幕上的 toast —— 没权限时的兜底，不弹任何系统弹窗
+//
+//  为了不打扰：每个进程只提醒一次，并且两次之间至少间隔 10 分钟
+//  （YouTube 在后台被系统反复拉起，不限制的话会一直响）。
+//
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// 插件已生效提醒。serverText 形如 "SOCKS5 192.168.3.9:7891"。任意线程可调。
+FOUNDATION_EXPORT void YTPNotifyTweakReady(NSString *serverText);
+
+/// 配置被关掉 / hook 没装上时的提示（不写通知中心，只弹 toast，且有冷却）
+FOUNDATION_EXPORT void YTPNotifyTweakDisabled(NSString *reason);
+
+NS_ASSUME_NONNULL_END

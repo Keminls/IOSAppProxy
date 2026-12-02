@@ -18,6 +18,10 @@ jobs:
       - name: Setup Theos
         uses: Randomblock1/theos-action@v1
 
+      - name: Read version from control
+        id: ver
+        run: echo "v=$(grep -m1 '^Version:' control | awk '{print $2}' | tr -d '\r')" >> "$GITHUB_OUTPUT"
+
       - name: Build rootless deb (full)
         run: make clean package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 SAFE_MODE=0
 
@@ -29,9 +33,11 @@ jobs:
           # Theos 会在 .theos/obj/<arch>/IOSAppProxy.dylib.dSYM/Contents/Resources/DWARF/
           # 下留一个同名文件，它不是 fat Mach-O，lipo -thin 会直接报
           # "must be a fat file when the -thin option is specified"。
-          bash scripts/collect-artifacts.sh IOSAppProxy
-          if [ -f out/IOSAppProxy-arm64.dylib ]; then
-            cp out/IOSAppProxy-arm64.dylib out/IOSAppProxy.dylib
+          # 产物名带版本：IOSAppProxy-${{ steps.ver.outputs.v }}-arm64e.dylib
+          bash scripts/collect-artifacts.sh IOSAppProxy "${{ steps.ver.outputs.v }}"
+          # 留一份不带版本号的别名，注入脚本里写死老路径的不用每次改
+          if [ -f "out/IOSAppProxy-${{ steps.ver.outputs.v }}-arm64.dylib" ]; then
+            cp "out/IOSAppProxy-${{ steps.ver.outputs.v }}-arm64.dylib" out/IOSAppProxy.dylib
           fi
           ls -l out
 
@@ -46,7 +52,7 @@ jobs:
       - name: Collect safe-mode artifacts
         if: ${{ inputs.with_safe }}
         run: |
-          bash scripts/collect-artifacts.sh IOSAppProxy-safe
+          bash scripts/collect-artifacts.sh IOSAppProxy-safe "${{ steps.ver.outputs.v }}"
           ls -l out
 
       - name: Inspect dylib
@@ -64,6 +70,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: IOSAppProxy
+          name: IOSAppProxy-${{ steps.ver.outputs.v }}
           path: out
           if-no-files-found: error

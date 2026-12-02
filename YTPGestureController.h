@@ -8,8 +8,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 底部 toast（任意线程可调）
+/// 底部 toast（任意线程可调），约 1.8 秒
 FOUNDATION_EXPORT void YTPShowToast(NSString *text);
+
+/// 同上，但停留更久（用于「插件已启用」这种需要看清的提示）
+FOUNDATION_EXPORT void YTPShowNotice(NSString *text);
 
 /// 当前最顶层的 ViewController
 FOUNDATION_EXPORT UIViewController * _Nullable YTPTopViewController(void);

@@ -67,6 +67,7 @@ UIViewController *YTPTopViewController(void) {
 @property (nonatomic, assign) NSInteger attachTicks;
 
 - (void)showToast:(NSString *)text;
+- (void)showToast:(NSString *)text duration:(NSTimeInterval)duration;
 
 @end
 
@@ -266,6 +267,10 @@ UIViewController *YTPTopViewController(void) {
 #pragma mark - Toast
 
 - (void)showToast:(NSString *)text {
+    [self showToast:text duration:1.6];
+}
+
+- (void)showToast:(NSString *)text duration:(NSTimeInterval)duration {
     if (text.length == 0) return;
     UIView *host = YTPTopViewController().view;
     if (!host) return;
@@ -292,7 +297,7 @@ UIViewController *YTPTopViewController(void) {
 
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.25
-                          delay:1.6
+                          delay:duration
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         weakSelf.toastLabel.alpha = 0;
@@ -308,5 +313,11 @@ UIViewController *YTPTopViewController(void) {
 void YTPShowToast(NSString *text) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [[YTPGestureController shared] showToast:text];
+    });
+}
+
+void YTPShowNotice(NSString *text) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[YTPGestureController shared] showToast:text duration:4.0];
     });
 }
