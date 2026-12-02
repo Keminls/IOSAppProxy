@@ -7,8 +7,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// "ElleKit/Substrate inline hook" / "fishhook 符号重绑定" / "未挂载"
+/// "ElleKit / Substrate" / "槽位重绑定" / "未挂载" / "安全模式"
 FOUNDATION_EXPORT NSString *YTPHookEngineName(void);
+
+/// 引擎 + 细节，例如 "槽位重绑定（12 处）"
+FOUNDATION_EXPORT NSString *YTPHookSummary(void);
 
 /// 当前被注入 App 的 bundle id
 FOUNDATION_EXPORT NSString *YTPCurrentBundleID(void);

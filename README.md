@@ -13,7 +13,8 @@
 | `YTPTunnel.h/.m` | SOCKS5 握手、IP→域名表、内网判断、连通性测试（hook 和界面共用） |
 | `YTPGestureController.h/.m` | 双指长按手势、设置界面弹出、toast |
 | `YTProxySettingsViewController.h/.m` | 设置界面：开关 / 服务器 / 高级 / 诊断 |
-| `fishhook/fishhook.c/.h` | Facebook 的符号重绑定库（BSD），没有 substrate/ElleKit 时的兜底方案。**必须随仓库一起提交** |
+| `YTPLog.h/.m` | 启动检查点日志，写 `<App 沙盒>/Library/Caches/ytproxy.log`，闪退后靠它定位 |
+| `fishhook/fishhook.c/.h` | 上游源码，**v1.4.0 起不再参与编译**。iOS 15+ 的 chained fixups 会让它读越界，留着只作参考 |
 | `YTProxy.plist` | MobileSubstrate 的注入过滤。`make package` 打 deb 时**必须**有它，否则 staging 阶段直接报 `missing a filter property list` |
 | `Makefile` | Theos 构建脚本，arm64 + arm64e，iOS 14+ |
 | `control` | deb 元信息 |
@@ -30,15 +31,17 @@
 1. 新建一个 GitHub 仓库，把本目录**全部内容**推上去（含 `.github/workflows/build.yml`）；
 2. 仓库页 → **Actions** → 左侧选 `Build` → 右上 **Run workflow**；
 3. 大约 3 分钟后，进这次 run 的页面，底部 **Artifacts** 下载 `dylib`；
-4. 解压后有三个产物：
-   - `YTProxy.dylib` ← 直接拿去注入（就是下面的 arm64 版，重命名过了）
-   - `YTProxy-iphoneos.arm64.dylib` / `YTProxy-iphoneos.arm64e.dylib` ← 两个切片。App Store 版 App 是 arm64，系统 App 是 arm64e，注入哪个就挑哪个
+4. 解压后有这些产物：
+   - `YTProxy.dylib` ← 直接拿去注入（= `YTProxy-arm64.dylib`，App Store 版 App 用这个）
+   - `YTProxy-arm64.dylib` / `YTProxy-arm64e.dylib` ← 两个切片。App Store 版 App 是 arm64，系统 App 是 arm64e
+   - `YTProxy-safe-arm64.dylib` / `YTProxy-safe-arm64e.dylib` ← **安全模式**，完全不 hook，只挂设置界面，用来二分定位闪退
    - `*.deb` ← 越狱用（rootless）
 
 Actions 里跑的实际命令是：
 
 ```bash
-make clean package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
+make clean package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1   # 完整版
+make clean && make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 SAFE_MODE=1  # 安全模式
 ```
 
 ### 方式二：本地 macOS + Theos
@@ -121,14 +124,14 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 2. **`getaddrinfo()` 记域名**：维护 IP→域名表，`connect` 时反查，命中就发 `ATYP=0x03` 域名请求，交给代理解析，避免本地 DNS 泄露。
 3. **拒掉 QUIC**：YouTube、部分 Google 系 App 默认走 HTTP/3（UDP 443）。`sendto` / `sendmsg` / `connect` 上对 UDP:443 返回 `ECONNREFUSED`，客户端探测失败后回落 TCP。不想拦就把 `blockQUIC` 改成 NO（但 UDP 会直连泄露）。
 4. **绕过清单**：127/8、10/8、172.16/12、192.168/16、169.254/16、100.64/10、组播，以及代理服务器自身，全部直连，避免环路、避免把内网流量也塞进代理。
-5. **非阻塞 socket**：握手期间临时清 `O_NONBLOCK` 并设 6 秒收发超时，完成后恢复原标志，尽量不干扰上层 select/poll。
+5. **非阻塞 socket**：握手期间临时清 `O_NONBLOCK` 并设 3 秒收发超时，完成后恢复原标志，尽量不干扰上层 select/poll。
 6. **上下文隔离**：所有状态都是进程内的，不写系统级配置、不装 VPN、不建 utun，所以 App 的 VPN 检测（看接口列表）看不到任何东西。
 7. **手势入口不依赖 hook**：`UILongPressGestureRecognizer`（2 指、0.5 秒）挂在宿主 key window 上，`cancelsTouchesInView = NO` 且允许与 App 自己的手势并行，所以不会吃掉 App 的双指缩放 / 拖拽；没有 ElleKit 的 TrollStore 环境也能呼出设置。
 
 ## 已知限制
 
 - **IPv6 不代理**：目标为 `AF_INET6` 时直接放行。有原生 IPv6 的网络可能被绕过。要堵死就在 `ytp_connect` 里对 v6 返回 `ENETUNREACH` 逼它回落 v4，或路由器关 v6。
-- **同步握手**：占用发起连接的线程，代理不通最多卡 6 秒。局域网代理一般 10ms 内完成，跨公网建议把 `tv_sec` 调小到 2~3。
+- **同步握手**：占用发起连接的线程，代理不通最多卡 3 秒；卡完会 `fail-open` 回落直连，不会把 App 网络打死。
 - **只管 TCP**：原生 UDP 业务（游戏、BT）不代理。
 - **不再依赖 Substrate/ElleKit 加载**：v1.2.0 起不链接 `libsubstrate`，改为运行时 `dlopen` 探测 ElleKit / Substrate / libhooker。找不到 hook 引擎时只打日志、不接管网络，**不会再闪退**。这也顺带解决了「注入器只搬 dylib 不搬依赖 → dyld 找不到 libsubstrate → App 秒退」这个最常见的坑。
 - **密码明文**：prefs plist 里是明文，别截图外发。
@@ -138,25 +141,65 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 | 环境 | 能不能用 | 走哪条路 |
 |---|---|---|
 | 越狱设备（Dopamine / palera1n 等） | ✅ 完整功能 | ElleKit 提供 `MSHookFunction`，inline hook 全覆盖 |
-| TrollStore + TrollFools（iOS ≤ 17.0） | ⚠️ 能用，功能打折 | 没有 hook 引擎，自动退回 fishhook 符号重绑定；只能覆盖 import 了 `connect` 的镜像。设置界面走系统手势识别器，**照样能双指长按呼出** |
-| 自签重打包（Sideloadly / Esign） | ⚠️ 同上 | 注入后重签 IPA，fishhook 路线 |
+| TrollStore + TrollFools（iOS ≤ 17.0） | ⚠️ 能用，功能打折 | 没有 hook 引擎，退回「Mach-O 槽位重绑定」（扫 `__got` / `__auth_got`，兼容 iOS 15+ 的 chained fixups）。能覆盖所有把符号走了导入表的调用；arm64e 的认证指针槽位会跳过 |
+| 自签重打包（Sideloadly / Esign） | ⚠️ 同上 | 注入后重签 IPA，同样走槽位重绑定 |
 | iOS 18 及以上 | ❌ TrollStore 不可用 | 官方注入链路已经没了，只能自签重打包，或等越狱 |
 
 **关于 iPhone 17 / iOS 27**：TrollStore 的上限是 iOS 17.0，iOS 27 上没有任何注入器可用。要在新机上跑，唯一现实路径是把 dylib 注入到一个已解密的 YouTube IPA 里，再用自己的证书重签安装（Esign / Sideloadly）。本工程编译时已经保留 **arm64e** 切片，`minos` 是 14.0，所以二进制本身在 iOS 27 / A19 上能加载；能不能真的接管流量，取决于那时 YouTube 是否还通过 `connect()` 出网。
 
 ## 注入后闪退怎么查
 
-先看崩溃日志：设置 → 隐私与安全性 → 分析与改进 → 分析数据 → 找 App 名的 `.ips`，看头两行。
+### 第一步：先确认 dylib 有没有被加载
+
+v1.4.0 起，dylib 一进构造函数就把检查点写进 App 自己的沙盒：
+
+```
+<App 容器>/Library/Caches/ytproxy.log
+```
+
+用 Filza 打开 `/var/mobile/Containers/Data/Application/`，按修改时间找最新的那个目录，进去看 `Library/Caches/ytproxy.log`。
+或者进 App 后双指长按 →「诊断」→「查看运行日志」→「复制」。
+
+| 日志情况 | 结论 |
+|---|---|
+| 文件根本不存在 | dylib 没被加载。问题在注入 / 签名 / 架构，跟代码无关 |
+| 开头有 `==== YTProxy 启动 ====`，停在某个 `ctor:` 行 | 就死在那一行，按最后一行定位 |
+| 有 `ctor: 初始化结束`，之后才崩 | 已经起来过了，问题在 hook 生效后对 App 的影响 |
+| 有 `ui: 手势已就绪` | 启动流程全通，后面的崩溃跟加载无关 |
+
+### 第二步：用安全模式二分（最快的一步）
+
+Actions 产物里现在有两个：
+
+- `YTProxy-arm64.dylib`：完整版，带 hook
+- `YTProxy-safe-arm64.dylib`：安全模式，**一个字节都不 hook**，只挂设置界面
+
+| 安全版 | 完整版 | 结论 |
+|---|---|---|
+| 不闪退 | 闪退 | hook 代码的问题，把 `ytproxy.log` 贴出来 |
+| 闪退 | 闪退 | 注入 / 签名 / 依赖的问题，别在代码里找 |
+
+### 第三步：看 .ips
+
+设置 → 隐私与安全性 → 分析与改进 → 分析数据 → 找 App 名的 `.ips`。看 `Exception Type` 和 `termination reason`：
 
 | 日志特征 | 原因 | 处理 |
 |---|---|---|
-| `Library not loaded: /var/jb/usr/lib/libsubstrate.dylib` | dylib 硬链接了 substrate，注入器没搬依赖 | v1.2.0 已修（改为运行时 dlsym） |
-| `EXC_BAD_ACCESS` 在 `dyld` / `_dyld_start` | 依赖或签名问题 | 用 TrollFools 重新注入，让它自己重签 |
-| `Code Signature Invalid` | 签名被破坏 | 同上；不要手动塞文件 |
-| 崩溃栈在 `ytp_*` 函数里 | 钩子逻辑问题 | 把栈贴出来 |
+| `Library not loaded: ...libsubstrate.dylib` | dylib 硬链接了 substrate，注入器没搬依赖 | 用 v1.3.0+ 的产物（已改成运行时 dlsym） |
+| `invalid code signature` / `Code Signature Invalid` | 注入后没重签 | TrollFools 重新注入让它自己签；自签重打包记得勾签名 |
+| `EXC_BAD_ACCESS` 落在 `dyld` / `_dyld_start`，且日志文件为空 | 加载阶段就崩了 | 依赖 / 签名 / 架构问题 |
+| `EXC_CRASH (SIGKILL)`，`termination reason: 0x8badf00d` | 启动超时被看门狗杀掉 | 最常见原因是代理不可达，把每条连接堵住拖垮启动。v1.4.0 已改默认关闭 + 3 秒超时 + 失败回落直连 |
+| 调用栈里有 `ytp_connect` / `ytp_getaddrinfo` | 钩子逻辑问题 | 把栈和 `ytproxy.log` 一起贴出来 |
 
-如果 v1.2.0 仍然秒退，且日志里没有 `[YTProxy]` 字样，说明连构造函数都没跑到，问题在加载层（依赖/签名/架构），与代理逻辑无关。
+### 卡在「起不来」时的一键急救
 
+如果配置里代理是开的、而且地址不可达，App 可能一启动就卡死，连设置界面都进不去。用 Filza 删掉这个文件，配置就回到「代理关闭」：
+
+```
+/var/mobile/Containers/Data/Application/<App UUID>/Library/Preferences/com.ytproxy.prefs.plist
+```
+
+v1.4.0 之后一般用不上这招——代理连不上会 `fail-open` 直接回落直连，不会再把 App 的网络打死。
 
 ## 调试
 
@@ -164,13 +207,34 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 log stream --predicate 'eventMessage CONTAINS "YTProxy"' --level debug
 ```
 
-正常应看到：`[YTProxy] loaded -> 192.168.3.9:7891 enabled=1 blockQUIC=1 engine=fishhook 符号重绑定`。
+正常应看到：
 
-如果看到 `没有可用的 hook 引擎`，说明设备上既没有 ElleKit 也没有 Substrate——纯 TrollStore 裸机就是这种情况，需要在 TrollFools 注入时一并注入 `libellekit.dylib`，或先装好 ElleKit。
+```
+[YTProxy] ==== YTProxy 启动 ====
+[YTProxy] ctor: 配置 host=192.168.3.9 port=7891 enabled=0 blockQUIC=1
+[YTProxy] hook: 没有 inline hook 引擎，改用槽位重绑定
+[YTProxy] got: 扫描 168 个镜像，替换 12 个槽位，跳过认证指针 0 个
+[YTProxy] ctor: 引擎=槽位重绑定（12 处）
+[YTProxy] ctor: 初始化结束
+[YTProxy] ui: 手势已挂到 com.google.ios.youtube 的 key window
+```
+
+看到 `引擎=未挂载` 说明这个环境不允许改写导入表（例如 arm64e 系统 App 的 `__auth_got`），代理不会生效，但界面还能用。
 
 连不上按这个顺序查：手机能否直连代理（`nc -vz 192.168.3.9 7891`）→ 代理是否允许局域网接入（Clash 系注意"允许局域网连接"开关）→ 是否只监听 127.0.0.1 → 改完配置有没有杀掉 App 重开（已建立的连接不会迁移）。
 
 ## 更新记录
+
+### v1.4.0
+
+这一版专门修「注入后打开就闪退」，同时把排查手段做进 App 里。
+
+- **默认不再开启代理**。之前 `enabled` 默认是 `YES`，而默认服务器是个内网 IP。注入进去第一次打开 App，所有连接都往这个不可达的地址上撞，每条卡 3~6 秒，启动阶段很容易被看门狗判超时直接杀掉（`.ips` 里是 `SIGKILL` + `0x8badf00d`），表现就是「打开就闪退」。现在默认关闭，第一次进来完全直连，要用了再自己开。
+- **fail-open**：代理连不上 / SOCKS5 握手失败时，回落成直连（新建 socket 再 `dup2` 覆盖），不会再把 App 的网络打死。超时也从 6 秒收到 3 秒。
+- **去掉 facebook fishhook**。iOS 15+ 的 App 用 chained fixups 链接，`__la_symbol_ptr` 的间接符号表已经不存在，老 fishhook 在那里按索引读 `nlist` 会越界，在启动阶段就是 `EXC_BAD_ACCESS`。现在改成扫 `__got` / `__auth_got` 槽位：dyld 解析完以后槽位里就是真实函数地址，值等于 `dlsym("connect")` 的就换成我们的实现。不解析间接符号表，最坏情况只是「没换上」，不会踩坏内存。
+- **构造函数不再碰 UIKit**：手势注册挪到主队列回调里，dylib 加载阶段只读配置、装 hook。
+- **加了启动检查点日志**：`<App 沙盒>/Library/Caches/ytproxy.log`，构造函数每一步都落盘；设置界面「诊断」加了「查看运行日志」，可以一键复制。
+- **CI 多出一个安全模式产物** `YTProxy-safe-arm64.dylib`：完全不 hook，用来二分定位「到底是我代码的问题还是注入的问题」。
 
 ### v1.3.0
 

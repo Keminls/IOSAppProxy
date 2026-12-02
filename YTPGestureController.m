@@ -7,6 +7,7 @@
 #import <QuartzCore/QuartzCore.h>
 
 #import "YTPRuntime.h"
+#import "YTPLog.h"
 #import "YTProxySettingsViewController.h"
 
 static BOOL gGestureAvailable = NO;
@@ -111,7 +112,11 @@ UIViewController *YTPTopViewController(void) {
 
 - (void)attachToKeyWindowIfNeeded {
     UIWindow *window = YTPKeyWindow();
-    if (!window) return;
+    if (!window) {
+        static BOOL logged = NO;
+        if (!logged) { logged = YES; YTPLogLine("ui: 还没有 key window，等通知重试"); }
+        return;
+    }
     if (window == self.attachedWindow && self.twoFingerPress) return;
 
     [self detachGestures];
@@ -132,6 +137,8 @@ UIViewController *YTPTopViewController(void) {
     self.twoFingerPress = press;
     self.attachedWindow = window;
     gGestureAvailable   = YES;
+
+    YTPLogLine("ui: 手势已挂到 %@ 的 key window", YTPCurrentBundleID());
 }
 
 - (void)detachGestures {

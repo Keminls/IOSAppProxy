@@ -1,8 +1,8 @@
 Package: com.keminl.ytproxy
 Name: YTProxy
-Version: 1.3.0
+Version: 1.4.0
 Architecture: iphoneos-arm
-Description: 给任意注入的 App 单独挂 SOCKS5 代理，每个 App 配置独立；双指长按呼出设置界面，可开关代理、改服务器、测试连通性
+Description: 给任意注入的 App 单独挂 SOCKS5 代理，每个 App 配置独立；双指长按呼出设置界面，可开关代理、改服务器、看运行日志、测试连通性
 Maintainer: keminl
 Author: keminl
 Section: Tweaks

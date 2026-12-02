@@ -13,20 +13,34 @@ jobs:
       - name: Setup Theos
         uses: Randomblock1/theos-action@v1
 
-      - name: Build rootless deb
-        run: make clean package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
+      - name: Build rootless deb (full)
+        run: make clean package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 SAFE_MODE=0
 
-      - name: Collect artifacts
+      - name: Collect full artifacts
         run: |
           mkdir -p out
           cp packages/*.deb out/ 2>/dev/null || true
-          # arm64 和 arm64e 分别留一份，App Store 版 App 用 arm64，系统 App 用 arm64e
+          # arm64 和 arm64e 分别留一份：App Store 版 App 用 arm64，系统 App 用 arm64e
           for f in $(find .theos/obj -name "YTProxy.dylib"); do
             arch=$(basename $(dirname "$f"))
             cp "$f" "out/YTProxy-${arch}.dylib"
           done
-          if [ -f out/YTProxy-iphoneos.arm64.dylib ]; then
-            cp out/YTProxy-iphoneos.arm64.dylib out/YTProxy.dylib
+          ls -l out
+
+      # 安全模式：一个字节都不 hook，只加载设置界面。
+      # 安全版不闪退、完整版闪退 → 问题在 hook 代码；
+      # 两个都闪退 → 问题在注入 / 签名，不在本工程。
+      - name: Build safe-mode dylib
+        run: make clean && make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 SAFE_MODE=1
+
+      - name: Collect safe-mode artifacts
+        run: |
+          for f in $(find .theos/obj -name "YTProxy.dylib"); do
+            arch=$(basename $(dirname "$f"))
+            cp "$f" "out/YTProxy-safe-${arch}.dylib"
+          done
+          if [ -f out/YTProxy-arm64.dylib ]; then
+            cp out/YTProxy-arm64.dylib out/YTProxy.dylib
           fi
           ls -l out
 
@@ -38,7 +52,7 @@ jobs:
             otool -L "$f"
             lipo -info "$f"
             if otool -L "$f" | grep -qi "substrate\|ellekit"; then
-              echo "::error::file=$f does not embed a libsubstrate/ellekit load command"
+              echo "::error::file=$f 被链接进了 libsubstrate/ellekit，注入后会 dyld 失败"
               exit 1
             fi
           done

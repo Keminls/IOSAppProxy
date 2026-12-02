@@ -7,7 +7,9 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/time.h>
@@ -203,6 +205,42 @@ BOOL YTPSocks5Handshake(int fd, const char *host, uint16_t port,
 
 #pragma mark - 一次性连通性测试
 
+// SO_SNDTIMEO 管不住 connect()：目标不可达且不回 RST 时，阻塞 connect 会卡几十秒，
+// 界面上的「正在测试…」就会一直转。这里自己用非阻塞 + poll 卡住时间上限。
+static BOOL ytp_timed_connect(int fd, const struct sockaddr *addr, socklen_t len, NSTimeInterval timeout) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    int rc = connect(fd, addr, len);
+    if (rc != 0 && errno != EINPROGRESS) {
+        int e = errno;
+        if (flags >= 0) fcntl(fd, F_SETFL, flags);
+        errno = e;
+        return NO;
+    }
+
+    if (rc != 0) {
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        int ms = (int)(MAX(1.0, timeout) * 1000.0);
+        if (poll(&pfd, 1, ms) <= 0) {
+            if (flags >= 0) fcntl(fd, F_SETFL, flags);
+            if (errno == 0 || errno == EINPROGRESS) errno = ETIMEDOUT;
+            return NO;
+        }
+        int soErr = 0;
+        socklen_t soLen = sizeof(soErr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0) {
+            if (flags >= 0) fcntl(fd, F_SETFL, flags);
+            errno = soErr ? soErr : ECONNREFUSED;
+            return NO;
+        }
+    }
+
+    // 后续握手用阻塞读写 + SO_RCVTIMEO，恢复原来的标志
+    if (flags >= 0) fcntl(fd, F_SETFL, flags);
+    return YES;
+}
+
 static BOOL ytp_resolve_ipv4(const char *host, struct in_addr *out) {
     if (inet_pton(AF_INET, host, out) == 1) return YES;
 
@@ -250,12 +288,16 @@ NSString *YTPRunProxyTest(NSString *proxyHost, uint16_t proxyPort,
 
     // 这条连接是「测试用」的，必须保持直连，不能被自己的 hook 再改写一次
     YTPSetBypassHook(YES);
-    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    BOOL ok = ytp_timed_connect(fd, (struct sockaddr *)&sa, sizeof(sa), timeout);
     int e  = errno;
     YTPSetBypassHook(NO);
 
-    if (rc != 0) {
+    if (!ok) {
         close(fd);
+        if (e == ETIMEDOUT) {
+            return [NSString stringWithFormat:@"❌ 连 %@:%u 超时（%.0f 秒）\n检查手机与代理是否同一网段、代理是否允许局域网接入",
+                    proxyHost, (unsigned int)proxyPort, timeout];
+        }
         return [NSString stringWithFormat:@"❌ 连不上 %@:%u（%s）\n检查手机与代理是否同一网段、代理是否允许局域网接入",
                 proxyHost, (unsigned int)proxyPort, strerror(e)];
     }

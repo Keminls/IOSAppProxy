@@ -29,7 +29,10 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         _port               = YTPDefaultPort;
         _username           = @"";
         _password           = @"";
-        _enabled            = YES;
+        // 默认关闭：注入进来第一次打开 App 必须完全直连。
+        // 默认开启 + 默认填的那个内网 IP 连不上，等于把 App 的每条连接都拖 3 秒，
+        // 启动阶段很容易被看门狗判定无响应直接杀掉（表现就是「打开就闪退」）。
+        _enabled            = NO;
         _blockQUIC          = YES;
     }
     return self;
@@ -79,7 +82,7 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         _port               = YTPDefaultPort;
         _username           = @"";
         _password           = @"";
-        _enabled            = YES;
+        _enabled            = NO;   // 默认状态是「关闭」，恢复默认自然也是关闭
         _blockQUIC          = YES;
     }
     [self save];

@@ -8,6 +8,7 @@
 
 #import "YTProxyConfig.h"
 #import "YTPGestureController.h"
+#import "YTPLog.h"
 #import "YTPRuntime.h"
 #import "YTPTunnel.h"
 
@@ -56,7 +57,10 @@
 
 @end
 
-#pragma mark -
+#pragma mark - 日志查看
+
+@interface YTPLogViewController : UIViewController
+@end
 
 typedef NS_ENUM(NSInteger, YTPSection) {
     YTPSectionSwitch = 0,
@@ -298,7 +302,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 - (void)resetTapped {
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"恢复默认设置"
-                                            message:[NSString stringWithFormat:@"会覆盖本 App 的代理配置为 %@:%u，并重新开启代理",
+                                            message:[NSString stringWithFormat:@"会把本 App 的配置还原成 %@:%u，并把代理开关关掉",
                                                      YTPDefaultHost, (unsigned int)YTPDefaultPort]
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
@@ -316,6 +320,11 @@ static const uint16_t kYTPTestTargetPort   = 443;
     sheet.popoverPresentationController.sourceRect =
         CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showLogTapped {
+    YTPLogViewController *vc = [[YTPLogViewController alloc] init];
+    [self.navigationController pushViewController:vc animated:YES];
 }
 
 - (NSString *)trimmedText:(NSString *)text {
@@ -341,7 +350,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         case YTPSectionSwitch:   return 1;
         case YTPSectionServer:   return 4;
         case YTPSectionAdvanced: return 1;
-        case YTPSectionDiagnose: return 2;
+        case YTPSectionDiagnose: return 3;
         default:                 return 0;
     }
 }
@@ -396,6 +405,10 @@ static const uint16_t kYTPTestTargetPort   = 443;
             } else {
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             }
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = @"查看运行日志";
+            cell.textLabel.textColor = self.view.tintColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else {
             cell.textLabel.text = @"恢复默认设置";
             cell.textLabel.textColor = UIColor.systemRedColor;
@@ -439,6 +452,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
     if (indexPath.section == YTPSectionDiagnose) {
         if (indexPath.row == 0) {
             [self testTapped];
+        } else if (indexPath.row == 1) {
+            [self showLogTapped];
         } else {
             [self resetTapped];
         }
@@ -451,7 +466,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     switch (section) {
         case YTPSectionSwitch:
             return [NSString stringWithFormat:@"App：%@\n引擎：%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
-                    YTPCurrentBundleID(), YTPHookEngineName()];
+                    YTPCurrentBundleID(), YTPHookSummary()];
         case YTPSectionServer:
             return @"服务器支持 IP 或域名；用户名、密码留空即无认证 SOCKS5。保存后只影响新建立的连接。";
         case YTPSectionAdvanced:
@@ -514,6 +529,46 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [UIView animateWithDuration:duration animations:^{
         [self.view layoutIfNeeded];
     }];
+}
+
+@end
+
+#pragma mark - 日志查看
+
+@implementation YTPLogViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+
+    self.title = @"运行日志";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    UITextView *textView = [[UITextView alloc] initWithFrame:self.view.bounds];
+    textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    textView.editable = NO;
+    textView.alwaysBounceVertical = YES;
+    textView.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont systemFontOfSize:11];
+    textView.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
+    textView.text = [self logText];
+    [self.view addSubview:textView];
+
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"复制"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(copyTapped)];
+}
+
+- (NSString *)logText {
+    return [NSString stringWithFormat:@"日志：%@\n引擎：%@\n\n%@",
+            YTPLogFilePath() ?: @"（还没建立）",
+            YTPHookSummary(),
+            YTPLogTail(64 * 1024)];
+}
+
+- (void)copyTapped {
+    UIPasteboard.generalPasteboard.string = [self logText];
+    YTPShowToast(@"日志已复制到剪贴板");
 }
 
 @end

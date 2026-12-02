@@ -6,22 +6,30 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = YTProxy
 
-# fishhook 直接随仓库走（vendor 进来的），CI 不需要联网拉依赖
+# 注意：fishhook/ 目录保留在仓库里只作参考，**不再参与编译**。
+# 官方 fishhook 不支持 iOS 15+ 的 chained fixups，去扫 __la_symbol_ptr 的
+# 间接符号表会越界，注入后在启动阶段直接 EXC_BAD_ACCESS。
+# 现在的兜底方案在 Tweak.xm 里：直接扫 __got / __auth_got 槽位替换。
 YTProxy_FILES = Tweak.xm \
                 YTProxyConfig.m \
                 YTPTunnel.m \
+                YTPLog.m \
                 YTPGestureController.m \
-                YTProxySettingsViewController.m \
-                fishhook/fishhook_wrapper.m
+                YTProxySettingsViewController.m
 
 YTProxy_CFLAGS = -fobjc-arc \
                  -I. \
                  -I$(THEOS_PROJECT_DIR) \
-                 -Ifishhook \
                  -Wno-deprecated-declarations \
                  -Wno-error
 
 YTProxy_FRAMEWORKS = UIKit Foundation QuartzCore
+
+# 安全模式：完全不 hook，只加载设置界面。
+# 用来二分定位闪退——安全模式也闪退，就说明问题在注入 / 签名，不在代码。
+ifeq ($(SAFE_MODE),1)
+YTProxy_CFLAGS += -DYTP_SAFE_MODE=1
+endif
 
 # 注意：这里**不要**加 YTProxy_LIBRARIES = substrate。
 # 一旦链上它，dylib 就多一条 libsubstrate.dylib 的加载依赖；
