@@ -20,7 +20,28 @@ jobs:
         run: |
           mkdir -p out
           cp packages/*.deb out/ 2>/dev/null || true
-          find .theos/obj -name "YTProxy.dylib" -exec cp {} out/ \;
+          # arm64 和 arm64e 分别留一份，App Store 版 App 用 arm64，系统 App 用 arm64e
+          for f in $(find .theos/obj -name "YTProxy.dylib"); do
+            arch=$(basename $(dirname "$f"))
+            cp "$f" "out/YTProxy-${arch}.dylib"
+          done
+          if [ -f out/YTProxy-iphoneos.arm64.dylib ]; then
+            cp out/YTProxy-iphoneos.arm64.dylib out/YTProxy.dylib
+          fi
+          ls -l out
+
+      - name: Inspect dylib
+        run: |
+          # 依赖里出现 substrate = 注入器没搬依赖时会秒退，这里直接让 CI 失败
+          for f in out/*.dylib; do
+            echo "== $f"
+            otool -L "$f"
+            lipo -info "$f"
+            if otool -L "$f" | grep -qi "substrate\|ellekit"; then
+              echo "::error::file=$f does not embed a libsubstrate/ellekit load command"
+              exit 1
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:

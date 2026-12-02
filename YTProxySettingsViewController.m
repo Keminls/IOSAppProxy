@@ -1,0 +1,519 @@
+//
+//  YTProxySettingsViewController.m
+//
+
+#import "YTProxySettingsViewController.h"
+
+#import <QuartzCore/QuartzCore.h>
+
+#import "YTProxyConfig.h"
+#import "YTPGestureController.h"
+#import "YTPRuntime.h"
+#import "YTPTunnel.h"
+
+#pragma mark - 左右布局的输入行
+
+@interface YTPFieldCell : UITableViewCell
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UITextField *field;
+- (instancetype)initWithName:(NSString *)name placeholder:(NSString *)placeholder;
+@end
+
+@implementation YTPFieldCell
+
+- (instancetype)initWithName:(NSString *)name placeholder:(NSString *)placeholder {
+    if ((self = [super initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil])) {
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _nameLabel.font = [UIFont systemFontOfSize:16];
+        _nameLabel.textColor = UIColor.labelColor;
+        _nameLabel.text = name;
+        [self.contentView addSubview:_nameLabel];
+
+        _field = [[UITextField alloc] initWithFrame:CGRectZero];
+        _field.font = [UIFont systemFontOfSize:16];
+        _field.placeholder = placeholder;
+        _field.borderStyle = UITextBorderStyleNone;
+        _field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        _field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        _field.autocorrectionType = UITextAutocorrectionTypeNo;
+        _field.spellCheckingType = UITextSpellCheckingTypeNo;
+        _field.returnKeyType = UIReturnKeyDone;
+        [self.contentView addSubview:_field];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.contentView.bounds;
+    CGFloat padding = 16.0;
+    self.nameLabel.frame = CGRectMake(padding, 0, 88.0, bounds.size.height);
+    CGFloat originX = CGRectGetMaxX(self.nameLabel.frame) + 8.0;
+    self.field.frame = CGRectMake(originX, 0, bounds.size.width - originX - padding, bounds.size.height);
+}
+
+@end
+
+#pragma mark -
+
+typedef NS_ENUM(NSInteger, YTPSection) {
+    YTPSectionSwitch = 0,
+    YTPSectionServer,
+    YTPSectionAdvanced,
+    YTPSectionDiagnose,
+    YTPSectionCount
+};
+
+static NSString *const kYTPTestTargetHost = @"www.youtube.com";
+static const uint16_t kYTPTestTargetPort   = 443;
+
+@interface YTProxySettingsViewController () <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
+
+@property (nonatomic, strong) UITableView *tableView;
+
+@property (nonatomic, strong) UISwitch *enabledSwitch;
+@property (nonatomic, strong) UISwitch *quicSwitch;
+
+@property (nonatomic, strong) YTPFieldCell *hostCell;
+@property (nonatomic, strong) YTPFieldCell *portCell;
+@property (nonatomic, strong) YTPFieldCell *userCell;
+@property (nonatomic, strong) YTPFieldCell *passCell;
+
+@property (nonatomic, copy, nullable) NSString *testResult;
+@property (nonatomic, assign) BOOL testing;
+@property (nonatomic, assign) BOOL notifiedClose;
+
+@end
+
+@implementation YTProxySettingsViewController
+
+#pragma mark - 生命周期
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+
+    self.title = @"SOCKS5 代理";
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"关闭"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(closeTapped)];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"保存"
+                                         style:UIBarButtonItemStyleDone
+                                        target:self
+                                        action:@selector(saveTapped)];
+
+    [self buildTableView];
+    [self buildControls];
+    [self loadFromStore];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillChange:)
+                                                 name:UIKeyboardWillChangeFrameNotification
+                                               object:nil];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || self.navigationController.isBeingDismissed) {
+        [self notifyCloseOnce];
+    }
+}
+
+- (void)notifyCloseOnce {
+    if (self.notifiedClose) return;
+    self.notifiedClose = YES;
+    if (self.onClose) self.onClose();
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+#pragma mark - 构建界面
+
+- (void)buildTableView {
+    UITableView *tableView = [[UITableView alloc] initWithFrame:self.view.bounds
+                                                          style:UITableViewStyleInsetGrouped];
+    tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tableView.dataSource = self;
+    tableView.delegate = self;
+    tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    [self.view addSubview:tableView];
+    self.tableView = tableView;
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                         action:@selector(dismissKeyboard)];
+    tap.cancelsTouchesInView = NO;
+    [tableView addGestureRecognizer:tap];
+}
+
+- (void)buildControls {
+    self.enabledSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.enabledSwitch addTarget:self
+                           action:@selector(enabledSwitchChanged:)
+                 forControlEvents:UIControlEventValueChanged];
+
+    self.quicSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.quicSwitch addTarget:self
+                        action:@selector(quicSwitchChanged:)
+              forControlEvents:UIControlEventValueChanged];
+
+    self.hostCell = [[YTPFieldCell alloc] initWithName:@"服务器" placeholder:@"IP 或域名，如 192.168.3.9"];
+    self.hostCell.field.keyboardType = UIKeyboardTypeURL;
+    self.hostCell.field.delegate = self;
+
+    self.portCell = [[YTPFieldCell alloc] initWithName:@"端口" placeholder:@"7891"];
+    self.portCell.field.keyboardType = UIKeyboardTypeNumberPad;
+    self.portCell.field.delegate = self;
+    self.portCell.field.inputAccessoryView = [self numberPadToolbar];
+
+    self.userCell = [[YTPFieldCell alloc] initWithName:@"用户名" placeholder:@"可留空"];
+    self.userCell.field.delegate = self;
+
+    self.passCell = [[YTPFieldCell alloc] initWithName:@"密码" placeholder:@"可留空"];
+    self.passCell.field.secureTextEntry = YES;
+    self.passCell.field.delegate = self;
+}
+
+- (UIToolbar *)numberPadToolbar {
+    UIToolbar *toolbar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+    toolbar.items = @[ [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
+                                                                   target:nil
+                                                                   action:nil],
+                       [[UIBarButtonItem alloc] initWithTitle:@"完成"
+                                                        style:UIBarButtonItemStyleDone
+                                                       target:self
+                                                       action:@selector(dismissKeyboard)] ];
+    [toolbar sizeToFit];
+    return toolbar;
+}
+
+- (void)loadFromStore {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    self.hostCell.field.text = cfg.host;
+    self.portCell.field.text = [@(cfg.port) stringValue];
+    self.userCell.field.text = cfg.username;
+    self.passCell.field.text = cfg.password;
+    self.enabledSwitch.on = cfg.enabled;
+    self.quicSwitch.on = cfg.blockQUIC;
+    [self.tableView reloadData];
+}
+
+#pragma mark - 交互
+
+- (void)dismissKeyboard {
+    [self.view endEditing:YES];
+}
+
+- (void)closeTapped {
+    UIViewController *target = self.navigationController ?: self;
+    [target dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)enabledSwitchChanged:(UISwitch *)sender {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    cfg.enabled = sender.isOn;
+    [cfg save];
+    if (sender.isOn) {
+        YTPShowToast([NSString stringWithFormat:@"代理已开启 → %@", cfg.endpointDescription]);
+    } else {
+        YTPShowToast(@"代理已关闭，新连接直连");
+    }
+    [self.tableView reloadData];
+}
+
+- (void)quicSwitchChanged:(UISwitch *)sender {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    cfg.blockQUIC = sender.isOn;
+    [cfg save];
+    YTPShowToast(sender.isOn ? @"已开启 QUIC 阻断" : @"已放行 QUIC（UDP 会直连）");
+}
+
+- (void)saveTapped {
+    [self.view endEditing:YES];
+
+    NSString *host = [self trimmedText:self.hostCell.field.text];
+    NSInteger port = [self.portCell.field.text integerValue];
+
+    if (host.length == 0) {
+        [self showAlertWithTitle:@"服务器不能为空" message:@"填一个 IP 或域名，例如 192.168.3.9"];
+        return;
+    }
+    if (port < 1 || port > 65535) {
+        [self showAlertWithTitle:@"端口无效" message:@"端口需要在 1–65535 之间"];
+        return;
+    }
+
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    cfg.host     = host;
+    cfg.port     = (uint16_t)port;
+    cfg.username = self.userCell.field.text ?: @"";
+    cfg.password = self.passCell.field.text ?: @"";
+    cfg.enabled  = self.enabledSwitch.isOn;
+    cfg.blockQUIC = self.quicSwitch.isOn;
+    [cfg save];
+
+    YTPShowToast([NSString stringWithFormat:@"已保存 %@，新连接立即生效", cfg.endpointDescription]);
+    [self.tableView reloadData];
+}
+
+- (void)testTapped {
+    if (self.testing) return;
+    [self.view endEditing:YES];
+
+    NSString *host = [self trimmedText:self.hostCell.field.text];
+    NSInteger port = [self.portCell.field.text integerValue];
+    if (host.length == 0 || port < 1 || port > 65535) {
+        [self showAlertWithTitle:@"先填好服务器" message:@"服务器和端口都填对了再测试"];
+        return;
+    }
+
+    self.testing = YES;
+    self.testResult = @"⏳ 正在连接代理…";
+    [self.tableView reloadData];
+
+    NSString *user = self.userCell.field.text ?: @"";
+    NSString *password = self.passCell.field.text ?: @"";
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *result = YTPRunProxyTest(host, (uint16_t)port, user, password,
+                                           kYTPTestTargetHost, kYTPTestTargetPort, 6.0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.testing = NO;
+            strongSelf.testResult = result;
+            [strongSelf.tableView reloadData];
+        });
+    });
+}
+
+- (void)resetTapped {
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"恢复默认设置"
+                                            message:[NSString stringWithFormat:@"会覆盖本 App 的代理配置为 %@:%u，并重新开启代理",
+                                                     YTPDefaultHost, (unsigned int)YTPDefaultPort]
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        [[YTProxyConfig shared] resetToDefaults];
+        [weakSelf loadFromStore];
+        YTPShowToast(@"已恢复默认设置");
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (NSString *)trimmedText:(NSString *)text {
+    return [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+}
+
+- (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark - UITableViewDataSource
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return YTPSectionCount;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    switch (section) {
+        case YTPSectionSwitch:   return 1;
+        case YTPSectionServer:   return 4;
+        case YTPSectionAdvanced: return 1;
+        case YTPSectionDiagnose: return 2;
+        default:                 return 0;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    switch (section) {
+        case YTPSectionSwitch:   return @"开关";
+        case YTPSectionServer:   return @"代理服务器";
+        case YTPSectionAdvanced: return @"高级";
+        case YTPSectionDiagnose: return @"诊断";
+        default:                 return nil;
+    }
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == YTPSectionSwitch) {
+        YTProxyConfig *cfg = [YTProxyConfig shared];
+        NSString *detail = [NSString stringWithFormat:@"%@ · %@",
+                            cfg.endpointDescription,
+                            self.enabledSwitch.isOn ? @"已开启" : @"已关闭（直连）"];
+        return [self switchCellWithTitle:@"启用代理" detail:detail toggle:self.enabledSwitch];
+    }
+
+    if (indexPath.section == YTPSectionServer) {
+        switch (indexPath.row) {
+            case 0:  return self.hostCell;
+            case 1:  return self.portCell;
+            case 2:  return self.userCell;
+            default: return self.passCell;
+        }
+    }
+
+    if (indexPath.section == YTPSectionAdvanced) {
+        return [self switchCellWithTitle:@"阻断 QUIC"
+                                  detail:@"拒掉 UDP 443，逼 App 回落 TCP"
+                                  toggle:self.quicSwitch];
+    }
+
+    if (indexPath.section == YTPSectionDiagnose) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                       reuseIdentifier:nil];
+        cell.textLabel.font = [UIFont systemFontOfSize:16];
+
+        if (indexPath.row == 0) {
+            cell.textLabel.text = self.testing ? @"正在测试…" : @"测试代理连通性";
+            cell.textLabel.textColor = self.view.tintColor;
+            if (self.testing) {
+                UIActivityIndicatorView *spinner =
+                    [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+                [spinner startAnimating];
+                cell.accessoryView = spinner;
+            } else {
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            }
+        } else {
+            cell.textLabel.text = @"恢复默认设置";
+            cell.textLabel.textColor = UIColor.systemRedColor;
+        }
+        return cell;
+    }
+
+    return [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+}
+
+- (UITableViewCell *)switchCellWithTitle:(NSString *)title detail:(NSString *)detail toggle:(UISwitch *)toggle {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                   reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.textLabel.text = title;
+    cell.textLabel.font = [UIFont systemFontOfSize:16];
+    cell.detailTextLabel.text = detail;
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
+    cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.accessoryView = toggle;
+    return cell;
+}
+
+#pragma mark - UITableViewDelegate
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == YTPSectionSwitch || indexPath.section == YTPSectionAdvanced) return 64.0;
+    return 52.0;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+    if (indexPath.section == YTPSectionServer) {
+        YTPFieldCell *cell = (YTPFieldCell *)[tableView cellForRowAtIndexPath:indexPath];
+        [cell.field becomeFirstResponder];
+        return;
+    }
+
+    if (indexPath.section == YTPSectionDiagnose) {
+        if (indexPath.row == 0) {
+            [self testTapped];
+        } else {
+            [self resetTapped];
+        }
+    }
+}
+
+#pragma mark - 分组说明文字
+
+- (NSString *)footerTextForSection:(NSInteger)section {
+    switch (section) {
+        case YTPSectionSwitch:
+            return [NSString stringWithFormat:@"App：%@\n引擎：%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
+                    YTPCurrentBundleID(), YTPHookEngineName()];
+        case YTPSectionServer:
+            return @"服务器支持 IP 或域名；用户名、密码留空即无认证 SOCKS5。保存后只影响新建立的连接。";
+        case YTPSectionAdvanced:
+            return @"YouTube / Google 系 App 默认走 HTTP/3（UDP 443），不阻断会绕过代理直连。";
+        case YTPSectionDiagnose:
+            return self.testResult ?: [NSString stringWithFormat:@"点「测试代理连通性」验证配置（经代理访问 %@:%u）。",
+                                       kYTPTestTargetHost, (unsigned int)kYTPTestTargetPort];
+        default:
+            return nil;
+    }
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    NSString *text = [self footerTextForSection:section];
+    if (text.length == 0) return 8.0;
+
+    CGFloat width = tableView.bounds.size.width - 40.0;
+    CGRect rect = [text boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX)
+                                     options:NSStringDrawingUsesLineFragmentOrigin
+                                  attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:12] }
+                                     context:nil];
+    return ceil(rect.size.height) + 18.0;
+}
+
+- (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
+    NSString *text = [self footerTextForSection:section];
+    if (text.length == 0) return nil;
+
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:12];
+    label.textColor = UIColor.secondaryLabelColor;
+    label.numberOfLines = 0;
+    label.textAlignment = NSTextAlignmentLeft;
+    return label;
+}
+
+#pragma mark - UITextFieldDelegate
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return YES;
+}
+
+#pragma mark - 键盘遮挡
+
+- (void)keyboardWillChange:(NSNotification *)notification {
+    NSDictionary *info = notification.userInfo;
+    CGRect endFrame = [info[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    NSTimeInterval duration = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+
+    CGRect converted = [self.view convertRect:endFrame fromView:nil];
+    CGFloat overlap = MAX(0.0, CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(converted));
+
+    UIEdgeInsets inset = self.tableView.contentInset;
+    inset.bottom = overlap;
+    self.tableView.contentInset = inset;
+    self.tableView.scrollIndicatorInsets = inset;
+
+    [UIView animateWithDuration:duration animations:^{
+        [self.view layoutIfNeeded];
+    }];
+}
+
+@end

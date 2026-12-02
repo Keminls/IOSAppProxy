@@ -1,0 +1,92 @@
+//
+//  YTProxyConfig.m
+//
+
+#import "YTProxyConfig.h"
+
+NSString *const YTPPrefsSuiteName = @"com.ytproxy.prefs";
+NSString *const YTPDefaultHost    = @"192.168.3.9";
+const uint16_t YTPDefaultPort     = 7891;
+
+/// 老版本的全局默认值路径：只在 App 自己还没有配置时作为兜底读取。
+static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preferences/com.ytproxy.plist";
+
+@implementation YTProxyConfig
+
++ (instancetype)shared {
+    static YTProxyConfig *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[YTProxyConfig alloc] init];
+        [instance reload];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _host               = YTPDefaultHost;
+        _port               = YTPDefaultPort;
+        _username           = @"";
+        _password           = @"";
+        _enabled            = YES;
+        _blockQUIC          = YES;
+    }
+    return self;
+}
+
+- (void)reload {
+    NSDictionary *dict = nil;
+    @synchronized (self) {
+        NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:YTPPrefsSuiteName];
+        NSDictionary *appDict = [ud dictionaryRepresentation];
+        if (appDict.count > 0) {
+            dict = appDict;
+        } else {
+            dict = [NSDictionary dictionaryWithContentsOfFile:kLegacyGlobalPrefsPath];
+        }
+        if (!dict || dict.count == 0) return;
+
+        if (dict[@"host"])               _host               = [dict[@"host"] description];
+        if (dict[@"port"])               _port               = (uint16_t)[dict[@"port"] intValue];
+        if (dict[@"username"])           _username           = [dict[@"username"] description];
+        if (dict[@"password"])           _password           = [dict[@"password"] description];
+        if (dict[@"enabled"])            _enabled            = [dict[@"enabled"] boolValue];
+        if (dict[@"blockQUIC"])          _blockQUIC          = [dict[@"blockQUIC"] boolValue];
+    }
+}
+
+- (void)save {
+    NSDictionary *dict;
+    @synchronized (self) {
+        dict = @{ @"host":               _host ?: @"",
+                  @"port":               @(_port),
+                  @"username":           _username ?: @"",
+                  @"password":           _password ?: @"",
+                  @"enabled":            @(_enabled),
+                  @"blockQUIC":          @(_blockQUIC) };
+    }
+    NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:YTPPrefsSuiteName];
+    for (NSString *key in dict) {
+        [ud setObject:dict[key] forKey:key];
+    }
+    [ud synchronize];
+}
+
+- (void)resetToDefaults {
+    @synchronized (self) {
+        _host               = YTPDefaultHost;
+        _port               = YTPDefaultPort;
+        _username           = @"";
+        _password           = @"";
+        _enabled            = YES;
+        _blockQUIC          = YES;
+    }
+    [self save];
+}
+
+- (NSString *)endpointDescription {
+    return [NSString stringWithFormat:@"%@:%u", self.host, (unsigned int)self.port];
+}
+
+@end

@@ -8,8 +8,12 @@
 
 | 文件 | 作用 |
 |---|---|
-| `Tweak.xm` | 全部逻辑：配置读写、SOCKS5 握手、connect/getaddrinfo 挂钩、三指双击面板 |
-| `fishhook.c` / `fishhook.h` | Facebook 的符号重绑定库（BSD），没有 substrate/ElleKit 时的兜底方案 |
+| `Tweak.xm` | 入口：hook 引擎探测、connect/getaddrinfo/sendto/sendmsg 改写、初始化 |
+| `YTProxyConfig.h/.m` | 配置模型，读写每个 App 自己的 `com.ytproxy.prefs` |
+| `YTPTunnel.h/.m` | SOCKS5 握手、IP→域名表、内网判断、连通性测试（hook 和界面共用） |
+| `YTPGestureController.h/.m` | 双指长按手势、设置界面弹出、toast |
+| `YTProxySettingsViewController.h/.m` | 设置界面：开关 / 服务器 / 高级 / 诊断 |
+| `fishhook/fishhook.c/.h` | Facebook 的符号重绑定库（BSD），没有 substrate/ElleKit 时的兜底方案。**必须随仓库一起提交** |
 | `YTProxy.plist` | MobileSubstrate 的注入过滤。`make package` 打 deb 时**必须**有它，否则 staging 阶段直接报 `missing a filter property list` |
 | `Makefile` | Theos 构建脚本，arm64 + arm64e，iOS 14+ |
 | `control` | deb 元信息 |
@@ -26,8 +30,9 @@
 1. 新建一个 GitHub 仓库，把本目录**全部内容**推上去（含 `.github/workflows/build.yml`）；
 2. 仓库页 → **Actions** → 左侧选 `Build` → 右上 **Run workflow**；
 3. 大约 3 分钟后，进这次 run 的页面，底部 **Artifacts** 下载 `dylib`；
-4. 解压得到两个文件：
-   - `YTProxy.dylib` ← 直接拿去注入
+4. 解压后有三个产物：
+   - `YTProxy.dylib` ← 直接拿去注入（就是下面的 arm64 版，重命名过了）
+   - `YTProxy-iphoneos.arm64.dylib` / `YTProxy-iphoneos.arm64e.dylib` ← 两个切片。App Store 版 App 是 arm64，系统 App 是 arm64e，注入哪个就挑哪个
    - `*.deb` ← 越狱用（rootless）
 
 Actions 里跑的实际命令是：
@@ -61,7 +66,7 @@ make clean package FINALPACKAGE=1
 
 ### 方式三：只要 dylib，不要 Theos
 
-理论上可以用 Xcode 建一个 iOS Dynamic Library target，把 `Tweak.xm` 里的 `%hook` / `%ctor` 换成手写 `__attribute__((constructor))` 和 `MSHookFunction` 调用，链接 `libsubstrate`。不推荐——Logos 的 `%hook` 省掉的样板代码比你想的多。老实走前两条。
+v1.3.0 起工程里已经没有 Logos 语法（没有 `%hook` / `%ctor`），全靠 `__attribute__((constructor))` 和运行时 `dlopen`/`dlsym`，所以理论上可以用 Xcode 建一个 iOS Dynamic Library target，把 5 个源文件丢进去直接编。但仍推荐走 Theos：codesign / 打包 deb / 多架构这些活它都替你做了。
 
 ## 安装 / 注入
 
@@ -84,20 +89,27 @@ Sileo 装 deb（注意：deb 方式需要 Filter，见下），或手动把 dyli
 
 ## 使用
 
-目标 App 里 **三指双击屏幕** 呼出面板：
+在目标 App 里 **双指长按屏幕 0.5 秒**，弹出设置界面（会有一记轻震反馈）。设置界面分四块：
 
-- 顶部会显示当前 App 的 bundle id，方便确认自己在改哪一份配置；
-- 四个输入框：服务器 IP / 端口 / 用户名 / 密码，改完点「保存并启用」；
-- 「关闭代理」把开关关掉，重启 App 后完全直连；
-- 保存时底部 toast 回显生效地址。
+| 分组 | 内容 |
+|---|---|
+| 开关 | 「启用代理」一拨即生效；副标题显示当前生效的 `服务器:端口` 和开关状态 |
+| 代理服务器 | 服务器（IP 或域名）、端口、用户名、密码；改完点右上角「保存」 |
+| 高级 | 阻断 QUIC（拒掉 UDP 443，逼 YouTube 回落 TCP） |
+| 诊断 | 「测试代理连通性」会真的连一次代理并完成 SOCKS5 握手（默认访问 `www.youtube.com:443`），结果写在分组下方；「恢复默认设置」一键还原 |
 
-配置落在各自 App 容器里的 `Library/Preferences/com.ytproxy.prefs.plist`。另外 `Tweak.xm` 顶部定义了全局默认值路径：
+- 开关、QUIC 是**立即生效**的，只影响新建立的连接；已经建立的连接不会迁移，想彻底干净就杀掉 App 重开。
+- 服务器 / 端口 / 账号密码改完必须点「保存」。
+- 底部 toast 会回显生效的 `host:port`。
+- 界面底部会显示当前 App 的 bundle id 和当前 hook 引擎，方便确认自己在改哪一份配置、走的是哪条路。
+
+配置落在各自 App 容器里的 `Library/Preferences/com.ytproxy.prefs.plist`（`YTProxyConfig.m` 里的 `kPrefsSuiteName`）。如果 App 自己还没有配置，会退回读老版本的全局默认值：
 
 ```objc
-static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.ytproxy.plist";
+static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preferences/com.ytproxy.plist";
 ```
 
-**注意优先级**：App 沙盒里有配置就用沙盒的，没有才读这个全局文件。所以想给所有 App 一个统一默认值，就放一个全局 plist；某个 App 一旦在面板里保存过，就用自己的那份，不会互相覆盖。
+**注意优先级**：App 沙盒里有配置就用沙盒的，没有才读这个全局文件。所以想给所有 App 一个统一默认值，就放一个全局 plist；某个 App 一旦在设置界面里保存过，就用自己的那份，不会互相覆盖。
 
 ## 改名
 
@@ -111,6 +123,7 @@ static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.ytprox
 4. **绕过清单**：127/8、10/8、172.16/12、192.168/16、169.254/16、100.64/10、组播，以及代理服务器自身，全部直连，避免环路、避免把内网流量也塞进代理。
 5. **非阻塞 socket**：握手期间临时清 `O_NONBLOCK` 并设 6 秒收发超时，完成后恢复原标志，尽量不干扰上层 select/poll。
 6. **上下文隔离**：所有状态都是进程内的，不写系统级配置、不装 VPN、不建 utun，所以 App 的 VPN 检测（看接口列表）看不到任何东西。
+7. **手势入口不依赖 hook**：`UILongPressGestureRecognizer`（2 指、0.5 秒）挂在宿主 key window 上，`cancelsTouchesInView = NO` 且允许与 App 自己的手势并行，所以不会吃掉 App 的双指缩放 / 拖拽；没有 ElleKit 的 TrollStore 环境也能呼出设置。
 
 ## 已知限制
 
@@ -124,8 +137,8 @@ static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.ytprox
 
 | 环境 | 能不能用 | 走哪条路 |
 |---|---|---|
-| 越狱设备（Dopamine / palera1n 等） | ✅ 完整功能 | ElleKit 提供 `MSHookFunction`，inline hook 全覆盖，手势面板可用 |
-| TrollStore + TrollFools（iOS ≤ 17.0） | ⚠️ 能用，功能打折 | 没有 hook 引擎，自动退回 fishhook 符号重绑定；只能覆盖 import 了 `connect` 的镜像，手势面板不可用 |
+| 越狱设备（Dopamine / palera1n 等） | ✅ 完整功能 | ElleKit 提供 `MSHookFunction`，inline hook 全覆盖 |
+| TrollStore + TrollFools（iOS ≤ 17.0） | ⚠️ 能用，功能打折 | 没有 hook 引擎，自动退回 fishhook 符号重绑定；只能覆盖 import 了 `connect` 的镜像。设置界面走系统手势识别器，**照样能双指长按呼出** |
 | 自签重打包（Sideloadly / Esign） | ⚠️ 同上 | 注入后重签 IPA，fishhook 路线 |
 | iOS 18 及以上 | ❌ TrollStore 不可用 | 官方注入链路已经没了，只能自签重打包，或等越狱 |
 
@@ -151,8 +164,17 @@ static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.ytprox
 log stream --predicate 'eventMessage CONTAINS "YTProxy"' --level debug
 ```
 
-正常应看到：`[YTProxy] loaded -> 192.168.3.9:7891 enabled=1 blockQUIC=1 gesture=1`。
+正常应看到：`[YTProxy] loaded -> 192.168.3.9:7891 enabled=1 blockQUIC=1 engine=fishhook 符号重绑定`。
 
 如果看到 `没有可用的 hook 引擎`，说明设备上既没有 ElleKit 也没有 Substrate——纯 TrollStore 裸机就是这种情况，需要在 TrollFools 注入时一并注入 `libellekit.dylib`，或先装好 ElleKit。
 
 连不上按这个顺序查：手机能否直连代理（`nc -vz 192.168.3.9 7891`）→ 代理是否允许局域网接入（Clash 系注意"允许局域网连接"开关）→ 是否只监听 127.0.0.1 → 改完配置有没有杀掉 App 重开（已建立的连接不会迁移）。
+
+## 更新记录
+
+### v1.3.0
+
+- **修掉 Actions 编译失败**：`Tweak.xm:7:9: fatal error: 'fishhook.h' file not found`。原因是源码里有 `#import "fishhook.h"`，但 `fishhook.c` / `fishhook.h` 从来没提交进仓库（README 里写了、仓库里没有）。现在把 Facebook 的 fishhook 源码放进 `fishhook/`，`Makefile` 里加 `-Ifishhook` 并把它列入编译源文件，CI 不需要联网拉依赖。
+- **顺手修掉一个秒退隐患**：原 `Makefile` 里有 `YTProxy_LIBRARIES = substrate`，会给 dylib 写一条 `libsubstrate.dylib` 的加载依赖，跟「运行时 dlopen 探测、不硬依赖」的设计自相矛盾；注入器只搬 dylib 时就会 `Library not loaded` 秒退。已删除，并在 CI 里加了 `otool -L` 检查，依赖里一旦出现 substrate/ellekit 直接让构建失败。
+- **新增设置界面**：双指长按呼出，含代理开关、服务器/端口/账号密码、QUIC 阻断、连通性测试、恢复默认。
+- **去掉 `%hook`**：手势改用系统手势识别器，不再需要 `MSHookMessageEx`；代码拆成 `Tweak.xm` + 4 个模块。
