@@ -23,7 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT void YTPLogOpen(void);
 
 /// 写一行日志，自动加时间戳、自动 flush。任意线程可调。
-FOUNDATION_EXPORT void YTPLogLine(const char *format, ...) NS_FORMAT_FUNCTION(1, 2);
+FOUNDATION_EXPORT void YTPLogLine(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 /// 日志文件绝对路径；一个都没写成功时返回 nil
 FOUNDATION_EXPORT NSString * _Nullable YTPLogFilePath(void);

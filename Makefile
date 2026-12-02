@@ -10,7 +10,7 @@ TWEAK_NAME = IOSAppProxy
 # 注意：fishhook/ 目录保留在仓库里只作参考，**不再参与编译**。
 # 官方 fishhook 不支持 iOS 15+ 的 chained fixups，去扫 __la_symbol_ptr 的
 # 间接符号表会越界，注入后在启动阶段直接 EXC_BAD_ACCESS。
-# 现在的兜底方案在 Tweak.xm 里：mach_vm_read_overwrite 安全扫 __got / __auth_got。
+# 现在的兜底方案在 Tweak.xm 里：vm_read_overwrite 安全扫 __got / __auth_got。
 IOSAppProxy_FILES = Tweak.xm \
                     YTProxyConfig.m \
                     YTPHookConfig.m \

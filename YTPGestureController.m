@@ -142,7 +142,7 @@ UIViewController *YTPTopViewController(void) {
     self.attachedWindow = window;
     gGestureAvailable   = YES;
 
-    YTPLogLine("ui: 手势已挂到 %@ 的 key window", YTPCurrentBundleID());
+    YTPLogLine("ui: 手势已挂到 %s 的 key window", YTPCurrentBundleID().UTF8String ?: "?");
 }
 
 - (void)detachGestures {

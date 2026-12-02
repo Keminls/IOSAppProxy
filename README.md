@@ -62,7 +62,7 @@ make clean package FINALPACKAGE=1
 
 产物位置：
 
-- deb：`packages/com.keminl.iosappproxy_1.5.0_iphoneos-arm.deb`
+- deb：`packages/com.keminl.iosappproxy_1.5.1_iphoneos-arm.deb`
 - **dylib**：`.theos/obj/iphoneos.arm64/IOSAppProxy.dylib`（arm64e 在 `.theos/obj/iphoneos.arm64e/`）
 - 想快速找：`find .theos/obj -name "*.dylib"`
 
@@ -167,7 +167,7 @@ v1.4.0 起，dylib 一进构造函数就把检查点写进 App 自己的沙盒�
 | 日志情况 | 结论 |
 |---|---|
 | 文件根本不存在 | dylib 没被加载。问题在注入 / 签名 / 架构，跟代码无关 |
-| 开头有 `==== IOSAppProxy 1.5.0 启动 ====`，停在某个 `ctor:` 行 | 就死在那一行，按最后一行定位 |
+| 开头有 `==== IOSAppProxy 1.5.1 启动 ====`，停在某个 `ctor:` 行 | 就死在那一行，按最后一行定位 |
 | 有 `ctor: 初始化结束`，之后才崩 | 已经起来过了，问题在 hook 生效后对 App 的影响 |
 | 有 `ui: 手势已就绪` / `ui: 引擎=...` | 启动流程全通，后面的崩溃跟加载无关 |
 
@@ -214,7 +214,7 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 正常应看到：
 
 ```
-[IOSAppProxy] ==== IOSAppProxy 1.5.0 启动 ====
+[IOSAppProxy] ==== IOSAppProxy 1.5.1 启动 ====
 [IOSAppProxy] ctor: pid=1234 safeMode=0 mainThread=1
 [IOSAppProxy] ctor: 初始化结束
 [IOSAppProxy] ui: 配置 enabled=1 scope=全部镜像 type=socks5 host=192.168.3.9 port=7891
@@ -233,6 +233,16 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 连不上按这个顺序查：手机能否直连代理（`nc -vz 192.168.3.9 7891`）→ 代理是否允许局域网接入（Clash 系注意"允许局域网连接"开关）→ 是否只监听 127.0.0.1 → 改完配置有没有杀掉 App 重开（已建立的连接不会迁移）。
 
 ## 更新记录
+
+### v1.5.1
+
+只修编译，不改行为。打的是 `IOSAppProxy 1.5.1`，日志第一行会写 `==== IOSAppProxy 1.5.1 启动 ====`，方便确认跑的是不是这一版。
+
+- **`mach_vm.h` 在 iOS SDK 里是 `#error` 桩**：Xcode 16.4 / iOS 18.5 SDK 的 `mach/mach_vm.h` 第一行就是 `#error mach_vm.h unsupported.`，只有 macOS 才有实现。改用等价的 `vm_read_overwrite` / `vm_protect`（`mach/vm_map.h`，LP64 下 `vm_address_t` / `vm_size_t` 都是 64 位，语义一致）。
+- **`malloc` 的返回值要显式转换**：`Tweak.xm` 走 ObjC++ 编译，`void *` 不能隐式转成 `uintptr_t *` / `uint8_t *`，补齐两个 cast。
+- **`@"..."` 和 `"..."` 不能拼接**：设置界面的日志自检串里混了 C 字符串字面量，改成全 `@"..."`。
+- **`YTPLogLine` 的格式注解换成 printf 规格**：原来是 `NS_FORMAT_FUNCTION`，编译器按 NSString 规则放行 `%@`，但实现里是 `vsnprintf`，`%@` 根本不会被替换（会原样输出）。现在改成 `__attribute__((format(printf, 1, 2)))`，这类错误在编译期就暴露；唯一一处 `%@` 已改成 `%s`。
+- 补 `#include <stdlib.h>` / `<sys/socket.h>`，不再靠别的头文件间接带进来。
 
 ### v1.5.0
 

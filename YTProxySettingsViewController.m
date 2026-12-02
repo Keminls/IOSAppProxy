@@ -107,7 +107,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 - (void)viewDidLoad {
     [super viewDidLoad];
 
-    self.title = @"SOCKS5 代理";
+    self.title = @"代理设置";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 
     self.navigationItem.leftBarButtonItem =
@@ -604,7 +604,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         }
         case YTPSectionServer:
             return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。保存后只影响新建立的连接。",
-                    [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP（CONNECT 隧道）" : @"SOCKS5"];;
+                    [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP（CONNECT 隧道）" : @"SOCKS5"];
         case YTPSectionAdvanced:
             return [NSString stringWithFormat:@"YouTube / Google 系 App 默认走 HTTP/3（UDP 443），不阻断会绕过代理直连。\nHook 范围：%@ —— 关掉之后代理一定不生效，只保留设置界面。",
                     YTPHookScopeName([YTProxyConfig shared].hookScope)];
@@ -699,13 +699,13 @@ static const uint16_t kYTPTestTargetPort   = 443;
 - (NSString *)logText {
     NSString *text = [NSString stringWithFormat:
         @"App：%@\n"
-         "引擎：%@\n"
-         "Hook 范围：%@\n"
-         "代理协议：%@\n"
-         "代理开关：%@\n"
-         "日志文件：%@\n"
-         "写失败的路径：\n%@\n"
-         "\n—— 日志 ——\n%@",
+        @"引擎：%@\n"
+        @"Hook 范围：%@\n"
+        @"代理协议：%@\n"
+        @"代理开关：%@\n"
+        @"日志文件：%@\n"
+        @"写失败的路径：\n%@\n"
+        @"\n—— 日志 ——\n%@",
         YTPCurrentBundleID(),
         YTPHookSummary(),
         YTPHookScopeName([YTProxyConfig shared].hookScope),

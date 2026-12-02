@@ -7,7 +7,7 @@
 //      装 hook 延后到主队列（App 已经起来之后）。
 //   2) hook 里不碰任何 ObjC 对象，只读 YTPHookConfig 的纯 C 快照。
 //      否则会在 XPC 自己发包时递归进 cfprefsd，轻则卡顿重则死锁。
-//   3) 扫 Mach-O 一律用 mach_vm_read_overwrite：读的是内核拷出来的副本，
+//   3) 扫 Mach-O 一律用 vm_read_overwrite：读的是内核拷出来的副本，
 //      地址算错了也只是返回失败，不会 EXC_BAD_ACCESS。
 //   4) 没有 inline hook 引擎时的兜底：改 __got / __auth_got 槽位。
 //      不再用 facebook fishhook（iOS 15+ 的 chained fixups 会让它越界）。
@@ -20,7 +20,7 @@
 
 #import <dlfcn.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
+#import <mach/vm_map.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/getsect.h>
@@ -44,6 +44,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -53,7 +54,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.5.0"
+#define YTP_VERSION "1.5.1"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -380,7 +381,7 @@ static ssize_t ytp_sendmsg(int fd, const struct msghdr *msg, int flags) {
 //
 // 与 fishhook 的区别：
 //   • 不解析 LC_DYSYMTAB 的间接符号表，iOS 15+ 的 chained fixups 不会越界；
-//   • 所有读取都走 mach_vm_read_overwrite（内核拷副本），地址算错只会返回失败；
+//   • 所有读取都走 vm_read_overwrite（内核拷副本），地址算错只会返回失败；
 //   • 写入前先按 4KB 页粒度 vm_protect，失败就跳过，绝不对只读页硬写。
 
 typedef struct {
@@ -401,13 +402,13 @@ static pthread_mutex_t gScanLock = PTHREAD_MUTEX_INITIALIZER;
 
 static BOOL ytp_read_mem(uintptr_t addr, void *dst, size_t len) {
     if (!addr || !dst || len == 0) return NO;
-    mach_vm_size_t out = 0;
-    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(),
-                                              (mach_vm_address_t)addr,
-                                              (mach_vm_size_t)len,
-                                              (mach_vm_address_t)dst,
-                                              &out);
-    return (kr == KERN_SUCCESS && out == (mach_vm_size_t)len);
+    vm_size_t out = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(),
+                                         (vm_address_t)addr,
+                                         (vm_size_t)len,
+                                         (vm_address_t)(uintptr_t)dst,
+                                         &out);
+    return (kr == KERN_SUCCESS && out == (vm_size_t)len);
 }
 
 static void *ytp_strip(void *p) {
@@ -438,17 +439,17 @@ static BOOL ytp_write_slot(uintptr_t addr, void *value) {
     if (pageSize == 0) pageSize = 4096;
     uintptr_t page = addr & ~(uintptr_t)(pageSize - 1);
 
-    kern_return_t kr = mach_vm_protect(mach_task_self(),
-                                       (mach_vm_address_t)page,
-                                       (mach_vm_size_t)pageSize,
-                                       FALSE,
-                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    kern_return_t kr = vm_protect(mach_task_self(),
+                                  (vm_address_t)page,
+                                  (vm_size_t)pageSize,
+                                  FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
-        kr = mach_vm_protect(mach_task_self(),
-                             (mach_vm_address_t)page,
-                             (mach_vm_size_t)pageSize,
-                             FALSE,
-                             VM_PROT_READ | VM_PROT_WRITE);
+        kr = vm_protect(mach_task_self(),
+                        (vm_address_t)page,
+                        (vm_size_t)pageSize,
+                        FALSE,
+                        VM_PROT_READ | VM_PROT_WRITE);
     }
     if (kr != KERN_SUCCESS) return NO;
 
@@ -470,7 +471,7 @@ static void ytp_scan_section(const struct section_64 *sect, intptr_t slide) {
     uintptr_t base = (uintptr_t)slide + (uintptr_t)sect->addr;
     if (!base) return;
 
-    uintptr_t *buf = malloc(bytes);
+    uintptr_t *buf = (uintptr_t *)malloc(bytes);
     if (!buf) return;
     if (!ytp_read_mem(base, buf, bytes)) {
         free(buf);
@@ -511,7 +512,7 @@ static void ytp_scan_image_at(uint32_t index) {
     if (!ytp_read_mem((uintptr_t)header, &mh, sizeof(mh))) return;
     if (mh.ncmds == 0 || mh.sizeofcmds == 0 || mh.sizeofcmds > (32u << 20)) return;
 
-    uint8_t *cmds = malloc(mh.sizeofcmds);
+    uint8_t *cmds = (uint8_t *)malloc(mh.sizeofcmds);
     if (!cmds) return;
     if (!ytp_read_mem((uintptr_t)header + sizeof(mh), cmds, mh.sizeofcmds)) {
         free(cmds);
