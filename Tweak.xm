@@ -59,7 +59,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.6.4"
+#define YTP_VERSION "1.6.5"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -684,6 +684,16 @@ static int  gPatched       = 0;
 static int  gScannedImages = 0;
 static int  gAuthSections  = 0;
 static int  gAuthBlocked   = 0;
+
+// iOS 15+ / LC_DYLD_CHAINED_FIXUPS 覆盖率诊断
+static int  gGotSections     = 0;   // 扫过的 got 类 section 数
+static int  gChainedSections = 0;   // 其中 type=S_REGULAR（chained fixups）的
+static int  gChainedAuthSkip = 0;   // chained 认证槽：diversity 未知，跳过以免验签崩
+static long gGotSlots        = 0;   // 读过的槽位总数
+static long gGotNonzero      = 0;   // 其中非零的
+static int  gGotImgLogLeft   = 20;  // 前 N 个「扫到 got 段」的镜像明细
+static int  gKeyImgLogLeft   = 15;  // Cronet / Google / Network 等重点镜像额外明细
+
 static uint32_t gNextImage = 0;
 static BOOL gViaGot        = NO;
 static pthread_mutex_t gScanLock = PTHREAD_MUTEX_INITIALIZER;
@@ -747,19 +757,55 @@ static BOOL ytp_write_slot(uintptr_t addr, void *value) {
 
 static int gHitLogLeft = 40;
 
+// iOS 15+ 用 LC_DYLD_CHAINED_FIXUPS 的镜像，__got / __auth_got 的 section
+// type 是 S_REGULAR(0)，不再是 S_NON_LAZY_SYMBOL_POINTERS(6)。上一版只按
+// flags 过滤，把这些镜像整片跳过了 —— 783 个镜像只换到 7 处，Cronet 和
+// 各种网络 SDK 的 connect/sendto/sendmsg 根本没被拦到。表现就是：
+//   · 系统代理 1082 的 CONNECT 隧道通了（CFNetwork 的槽位是老格式）
+//   · 首页 API 一条请求都没有（Cronet 自己建连，没被拦）
+//   · DNS connect 改写到本机中继成功，但 sendto 带原始地址发走，中继收不到
+// 现在按 section 名字认，名字里带 got / symbol_ptr 的一律扫。
+// dyld 在加载时已经把 chained fixups 槽位写成最终指针（arm64e 带 PAC），
+// 运行时不会再动这些槽位，所以读出来 strip 后直接替换是安全的。
+static BOOL ytp_is_got_section_name(const char *n) {
+    if (!n) return NO;
+    if (!strncmp(n, "__got", 5))            return YES;
+    if (!strncmp(n, "__auth_got", 10))      return YES;
+    if (!strncmp(n, "__la_symbol_ptr", 15)) return YES;
+    if (!strncmp(n, "__nl_symbol_ptr", 15)) return YES;
+    if (!strncmp(n, "__auth_ptr", 10))      return YES;
+    return NO;
+}
+
 static void ytp_scan_section(const struct section_64 *sect, intptr_t slide, uint32_t imgIndex) {
     uint32_t type = sect->flags & SECTION_TYPE;
-    if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) return;
+    BOOL byType   = (type == S_NON_LAZY_SYMBOL_POINTERS || type == S_LAZY_SYMBOL_POINTERS);
+    BOOL byName   = ytp_is_got_section_name(sect->sectname);
+    if (!byType && !byName) return;
     if (sect->size < sizeof(void *) || sect->size > (8u << 20)) return;
 
-    BOOL auth = (strncmp(sect->sectname, "__auth_got", sizeof(sect->sectname)) == 0) ||
+    BOOL auth = (strncmp(sect->sectname, "__auth_got", 10) == 0) ||
+                (strncmp(sect->sectname, "__auth_ptr", 10) == 0) ||
                 ((sect->flags & S_ATTR_AUTHENTICATED) != 0);
+
+    gGotSections++;
+    if (!byType) gChainedSections++;
+
+    // chained fixups 的认证槽，dyld 签名时可能带槽位地址作 diversity。
+    // 我们不知道那个值，写 div=0 的签名会让调用方验签失败直接 SIGILL，
+    // 所以这一类整段跳过（只统计）。Cronet 等第三方库是 arm64 非认证槽，
+    // 正是这次要补的那一批，不受影响。
+    if (auth && !byType) {
+        gChainedAuthSkip++;
+        return;
+    }
     if (auth) gAuthSections++;
 
     size_t bytes  = (size_t)sect->size;
     size_t count  = bytes / sizeof(void *);
     uintptr_t base = (uintptr_t)slide + (uintptr_t)sect->addr;
     if (!base) return;
+    gGotSlots += (long)count;
 
     uintptr_t *buf = (uintptr_t *)malloc(bytes);
     if (!buf) return;
@@ -771,12 +817,13 @@ static void ytp_scan_section(const struct section_64 *sect, intptr_t slide, uint
     for (size_t k = 0; k < count; k++) {
         uintptr_t raw = buf[k];
         if (!raw) continue;
+        gGotNonzero++;
 
         void *cur = ytp_strip((void *)raw);
-        for (int s = 0; s < gSpecCount; s++) {
-            if (cur != gSpecs[s].target) continue;
+        for (int i2 = 0; i2 < gSpecCount; i2++) {
+            if (cur != gSpecs[i2].target) continue;
 
-            void *value = gSpecs[s].replacement;
+            void *value = gSpecs[i2].replacement;
             if (auth) {
                 value = ytp_sign_for_slot(value);
                 if (!value) { gAuthBlocked++; break; }
@@ -787,11 +834,12 @@ static void ytp_scan_section(const struct section_64 *sect, intptr_t slide, uint
                     gHitLogLeft--;
                     const char *img   = _dyld_get_image_name(imgIndex);
                     const char *slash = img ? strrchr(img, '/') : NULL;
-                    YTPLogLine("got: 命中 %s %s %s -> %s",
+                    YTPLogLine("got: 命中 %s %s %s -> %s%s",
                                slash ? slash + 1 : (img ? img : "?"),
                                sect->sectname,
-                               gSpecs[s].name,
-                               auth ? "auth 槽" : "普通槽");
+                               gSpecs[i2].name,
+                               auth ? "auth 槽" : "普通槽",
+                               byType ? "" : "（chained）");
                 }
             }
             break;
@@ -827,6 +875,8 @@ static void ytp_scan_image_at(uint32_t index) {
     }
 
     gScannedImages++;
+    int gotBefore = gGotSections;
+    int hitBefore = gPatched;
 
     uint8_t *cursor = cmds;
     size_t remain = mh.sizeofcmds;
@@ -851,6 +901,24 @@ static void ytp_scan_image_at(uint32_t index) {
     }
 
     free(cmds);
+
+    int gotHere = gGotSections - gotBefore;
+    int hitHere = gPatched - hitBefore;
+    if (gotHere > 0) {
+        const char *nm = imgPath ? strrchr(imgPath, '/') : NULL;
+        nm = nm ? nm + 1 : (imgPath ? imgPath : "?");
+        BOOL key = (strstr(nm, "Cronet") || strstr(nm, "cronet") ||
+                    strstr(nm, "Google") || strstr(nm, "Network") ||
+                    strstr(nm, "grpc")   || strstr(nm, "quic")   ||
+                    strstr(nm, "boringssl"));
+        if (key && gKeyImgLogLeft > 0) {
+            gKeyImgLogLeft--;
+            YTPLogLine("got: 镜像 %s → %d 个 got 段，命中 %d 处（重点）", nm, gotHere, hitHere);
+        } else if (!key && gGotImgLogLeft > 0) {
+            gGotImgLogLeft--;
+            YTPLogLine("got: 镜像 %s → %d 个 got 段，命中 %d 处", nm, gotHere, hitHere);
+        }
+    }
 }
 
 // 只在 App 自己的 bundle 里找（MAIN 模式）
@@ -933,6 +1001,13 @@ static void ytp_reset_scan_cursor(void) {
     pthread_mutex_lock(&gScanLock);
     gNextImage = 0;
     gScannedImages = 0;
+    gGotSections = 0;
+    gChainedSections = 0;
+    gChainedAuthSkip = 0;
+    gGotSlots = 0;
+    gGotNonzero = 0;
+    gGotImgLogLeft = 20;
+    gKeyImgLogLeft = 15;
     pthread_mutex_unlock(&gScanLock);
 }
 
@@ -1004,8 +1079,9 @@ static void ytp_install_hooks(void) {
     YTPLogLine("got: 开始扫描（共 %u 个镜像）", total);
     ytp_scan_new_images();
 
-    YTPLogLine("got: 扫描 %d 个镜像，替换 %d 处，认证段 %d 个，认证槽位跳过 %d 个",
-               gScannedImages, gPatched, gAuthSections, gAuthBlocked);
+    YTPLogLine("got: 扫描 %d 个镜像，替换 %d 处；got 段 %d 个（chained %d 个），槽位 %ld 个/非零 %ld，认证段 %d 个，认证槽位跳过 %d 个，chained 认证段跳过 %d 个",
+               gScannedImages, gPatched, gGotSections, gChainedSections,
+               gGotSlots, gGotNonzero, gAuthSections, gAuthBlocked, gChainedAuthSkip);
 
     if (gPatched > 0) {
         g_engineName   = @"槽位重绑定";
