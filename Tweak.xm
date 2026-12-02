@@ -401,18 +401,26 @@ static ssize_t ytp_sendmsg(int fd, const struct msghdr *msg, int flags) {
 
 #pragma mark - 配置面板
 
-static UIViewController *ytp_top_view_controller(void) {
-    UIWindow *keyWindow = nil;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.isKeyWindow) { keyWindow = w; break; }
-            }
-            if (keyWindow) break;
+// 只走 UIScene 接口：keyWindow / windows 在 iOS 13/15 起已废弃，
+// 而 Theos 默认带 -Werror，用一次就会编译失败。
+static UIWindow *ytp_key_window(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.isKeyWindow) return w;
         }
     }
-    if (!keyWindow) keyWindow = UIApplication.sharedApplication.keyWindow;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindow *first = ((UIWindowScene *)scene).windows.firstObject;
+        if (first) return first;
+    }
+    return nil;
+}
+
+static UIViewController *ytp_top_view_controller(void) {
+    UIWindow *keyWindow = ytp_key_window();
+    if (!keyWindow) return nil;
     UIViewController *vc = keyWindow.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;
@@ -420,17 +428,7 @@ static UIViewController *ytp_top_view_controller(void) {
 
 static void ytp_toast(NSString *text) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *window = nil;
-        if (@available(iOS 13.0, *)) {
-            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                    if (w.isKeyWindow) { window = w; break; }
-                }
-                if (window) break;
-            }
-        }
-        if (!window) window = UIApplication.sharedApplication.keyWindow;
+        UIWindow *window = ytp_key_window();
         if (!window) return;
 
         UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
