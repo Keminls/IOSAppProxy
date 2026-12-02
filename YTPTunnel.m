@@ -3,6 +3,7 @@
 //
 
 #import "YTPTunnel.h"
+#import "YTPLog.h"
 #import "YTPRuntime.h"
 
 #include <arpa/inet.h>
@@ -365,11 +366,11 @@ static BOOL ytp_resolve_ipv4(const char *host, struct in_addr *out) {
     return YES;
 }
 
-NSString *YTPRunProxyTest(NSString *proxyHost, uint16_t proxyPort,
-                          NSString *user, NSString *pass,
-                          NSInteger proxyType,
-                          NSString *targetHost, uint16_t targetPort,
-                          NSTimeInterval timeout) {
+static NSString *ytp_run_proxy_test_inner(NSString *proxyHost, uint16_t proxyPort,
+                                          NSString *user, NSString *pass,
+                                          NSInteger proxyType,
+                                          NSString *targetHost, uint16_t targetPort,
+                                          NSTimeInterval timeout) {
     if (proxyHost.length == 0) return @"❌ 代理服务器为空";
     if (proxyPort == 0)        return @"❌ 代理端口无效";
 
@@ -427,4 +428,24 @@ NSString *YTPRunProxyTest(NSString *proxyHost, uint16_t proxyPort,
     return [NSString stringWithFormat:@"✅ 代理可用 %.0f ms（%@ 经 %@:%u 访问 %@:%u）",
             cost, proxyType == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
             proxyHost, (unsigned int)proxyPort, targetHost, (unsigned int)targetPort];
+}
+
+// 外层只负责把开始和结果写进日志。
+// 用户点「测试连通性」的时候，日志里必须留下痕迹 —— 否则「代理到底通不通」
+// 这件事永远只能靠猜。
+NSString *YTPRunProxyTest(NSString *proxyHost, uint16_t proxyPort,
+                          NSString *user, NSString *pass,
+                          NSInteger proxyType,
+                          NSString *targetHost, uint16_t targetPort,
+                          NSTimeInterval timeout) {
+    YTPLogLine("test: 开始 %s %s:%u -> %s:%u（超时 %.0f 秒）",
+               proxyType == YTPProxyTypeHTTP ? "HTTP" : "SOCKS5",
+               proxyHost.UTF8String ?: "?", (unsigned int)proxyPort,
+               targetHost.UTF8String ?: "?", (unsigned int)targetPort,
+               (double)timeout);
+
+    NSString *result = ytp_run_proxy_test_inner(proxyHost, proxyPort, user, pass,
+                                                proxyType, targetHost, targetPort, timeout);
+    YTPLogLine("test: 结果 %s", result.UTF8String ?: "?");
+    return result;
 }

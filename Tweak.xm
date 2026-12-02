@@ -56,7 +56,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.5.3"
+#define YTP_VERSION "1.5.4"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -201,6 +201,38 @@ static int ytp_fail_open(int fd, const struct sockaddr *addr, socklen_t len, int
 
 #pragma mark - Hook 实现
 
+// ---- 诊断：每条连接走哪条路 ----
+// 1.5.3 的日志只看得到「装上了 13 处」，看不到这 13 处到底有没有被调用、
+// 被调用时又为什么直连了。没有这些信息，下一步只能靠猜。
+static int gConnLogLeft = 60;
+
+static void ytp_addr_text(const struct sockaddr *addr, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!addr) { snprintf(out, cap, "(null)"); return; }
+
+    char ip[64] = {0};
+    if (addr->sa_family == AF_INET) {
+        const struct sockaddr_in *s = (const struct sockaddr_in *)addr;
+        inet_ntop(AF_INET, &s->sin_addr, ip, sizeof(ip));
+        snprintf(out, cap, "%s:%u", ip, ntohs(s->sin_port));
+    } else if (addr->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)addr;
+        inet_ntop(AF_INET6, &s->sin6_addr, ip, sizeof(ip));
+        snprintf(out, cap, "[%s]:%u", ip, ntohs(s->sin6_port));
+    } else {
+        snprintf(out, cap, "family=%d", addr->sa_family);
+    }
+}
+
+#define YTP_CONN_NOTE(...)                       \
+    do {                                         \
+        if (gConnLogLeft > 0) {                  \
+            gConnLogLeft--;                      \
+            YTPLogLine(__VA_ARGS__);             \
+        }                                        \
+    } while (0)
+
 // ---- 代理熔断 ----
 // 代理「连得上但握手失败」或者「压根不通」时，原来的逻辑是每条连接都等满 3 秒
 // 再回落直连。App 启动阶段几十条连接叠加起来就是几十秒白屏。
@@ -279,17 +311,29 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
 
+    char txt[128];
+    ytp_addr_text(addr, txt, sizeof(txt));
+
     if (!addr) return orig_connect(fd, addr, len);
     if (cfg.scope <= YTP_SCOPE_OFF) return orig_connect(fd, addr, len);
-    if (!cfg.ready || !cfg.enabled) return orig_connect(fd, addr, len);
-    if (addr->sa_family != AF_INET) return orig_connect(fd, addr, len);  // IPv6 暂直连
+    if (!cfg.ready || !cfg.enabled) {
+        YTP_CONN_NOTE("conn: %s 直连（代理未启用 ready=%d enabled=%d）", txt, cfg.ready, cfg.enabled);
+        return orig_connect(fd, addr, len);
+    }
+    if (addr->sa_family != AF_INET && addr->sa_family != AF_INET6) {
+        YTP_CONN_NOTE("conn: %s 直连（地址族 %d 不处理）", txt, addr->sa_family);
+        return orig_connect(fd, addr, len);
+    }
 
     // 熔断期内不碰代理，直接直连
-    if (ytp_breaker_open()) return orig_connect(fd, addr, len);
+    if (ytp_breaker_open()) {
+        YTP_CONN_NOTE("conn: %s 直连（熔断中）", txt);
+        return orig_connect(fd, addr, len);
+    }
 
-    const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-    uint16_t dport = ntohs(sin->sin_port);
-    struct in_addr dst = sin->sin_addr;
+    uint16_t dport = (addr->sa_family == AF_INET)
+                   ? ntohs(((const struct sockaddr_in *)addr)->sin_port)
+                   : ntohs(((const struct sockaddr_in6 *)addr)->sin6_port);
 
     int type = SOCK_STREAM;
     socklen_t tl = sizeof(type);
@@ -298,29 +342,53 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
     if (type == SOCK_DGRAM) {
         // 拒掉 QUIC，逼客户端回落 TCP
         if (cfg.blockQUIC && dport == 443) {
+            YTP_CONN_NOTE("conn: %s udp443 → 阻断 QUIC", txt);
             errno = ECONNREFUSED;
             return -1;
         }
+        YTP_CONN_NOTE("conn: %s udp 直连", txt);
         return orig_connect(fd, addr, len);
     }
 
     struct sockaddr_in paddr;
-    if (!ytp_resolve_proxy(&cfg, &paddr)) return orig_connect(fd, addr, len);
+    if (!ytp_resolve_proxy(&cfg, &paddr)) {
+        YTP_CONN_NOTE("conn: %s 直连（代理地址解析失败 host=%s）", txt, cfg.host);
+        return orig_connect(fd, addr, len);
+    }
+
+    if (addr->sa_family != AF_INET) {
+        // IPv6 目标：SOCKS5 握手只实现了 IPv4 / 域名两种 ATYP，暂时走不了代理。
+        // 但绝不静默直连 —— getaddrinfo 那边已经在剔除 AAAA，能走到这里
+        // 说明是 App 自己拼的地址或者缓存，日志里得留证据。
+        YTP_CONN_NOTE("conn: %s 直连（IPv6 目标，暂不支持走代理）", txt);
+        return orig_connect(fd, addr, len);
+    }
+
+    struct in_addr dst = ((const struct sockaddr_in *)addr)->sin_addr;
 
     // 连代理自身 / 局域网 / 回环，一律直连
-    if (paddr.sin_addr.s_addr == dst.s_addr) return orig_connect(fd, addr, len);
-    if (YTPAddressIsLocal(dst))              return orig_connect(fd, addr, len);
+    if (paddr.sin_addr.s_addr == dst.s_addr) {
+        YTP_CONN_NOTE("conn: %s 直连（这就是代理自身）", txt);
+        return orig_connect(fd, addr, len);
+    }
+    if (YTPAddressIsLocal(dst)) {
+        YTP_CONN_NOTE("conn: %s 直连（局域网/回环）", txt);
+        return orig_connect(fd, addr, len);
+    }
 
     char domain[256];
     if (!YTPLookupDomain(dst, domain, sizeof(domain))) {
         if (!inet_ntop(AF_INET, &dst, domain, sizeof(domain))) return orig_connect(fd, addr, len);
     }
 
+    YTP_CONN_NOTE("conn: %s → 代理 %s:%u（域名 %s）", txt, cfg.host, (unsigned int)cfg.port, domain);
+
     int flags = fcntl(fd, F_GETFL, 0);
     BOOL wasNonBlocking = (flags >= 0) && ((flags & O_NONBLOCK) != 0);
     if (wasNonBlocking) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 
     if (!ytp_connect_timeout(fd, (struct sockaddr *)&paddr, sizeof(paddr), 3)) {
+        YTP_CONN_NOTE("conn: 连代理 %s:%u 失败（%s）", cfg.host, (unsigned int)cfg.port, strerror(errno));
         if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
         ytp_breaker_note(NO);
         return ytp_fail_open(fd, addr, len, flags);
@@ -331,6 +399,8 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     if (!YTPHandshakeC(fd, cfg.type, domain, dport, cfg.user, cfg.pass)) {
+        YTP_CONN_NOTE("conn: %s:%u 握手失败（%s）", domain, (unsigned int)dport,
+                      cfg.type == YTPProxyTypeHTTP ? "HTTP CONNECT" : "SOCKS5");
         if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
         errno = ECONNREFUSED;
         ytp_breaker_note(NO);
@@ -359,14 +429,49 @@ static int ytp_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     return r;
 }
 
+static int gAddrLogLeft = 20;
+
 static int ytp_getaddrinfo_impl(const char *node, const char *service,
                                 const struct addrinfo *hints, struct addrinfo **res) {
     int r = orig_getaddrinfo(node, service, hints, res);
-    if (r == 0 && res && *res && node) {
+    if (r != 0 || !res || !*res || !node) return r;
+
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    BOOL intercepting = (cfg.ready && cfg.enabled && cfg.scope > YTP_SCOPE_OFF);
+
+    // 走代理时把 AAAA 记录摘掉，只留 A。
+    // YouTube / Google 系 App 默认优先 IPv6，而 connect 目前只能把 IPv4 目标
+    // 塞进 SOCKS5。留着 AAAA，App 会直接拿 IPv6 连出去 —— 拦不到、不报错，
+    // 表现就是「hook 装上了但代理一点没生效」。
+    // 例外：调用方点名只要 AF_INET6，或者这个域名压根没有 A 记录，就别动。
+    if (intercepting && !(hints && hints->ai_family == AF_INET6)) {
+        BOOL hasV4 = NO;
         for (struct addrinfo *ai = *res; ai; ai = ai->ai_next) {
-            if (ai->ai_family == AF_INET && ai->ai_addr) {
-                YTPRememberDomain(((struct sockaddr_in *)ai->ai_addr)->sin_addr, node);
+            if (ai->ai_family == AF_INET) { hasV4 = YES; break; }
+        }
+        if (hasV4) {
+            struct addrinfo *prev = NULL, *cur = *res, *next = NULL;
+            int dropped = 0;
+            for (; cur; cur = next) {
+                next = cur->ai_next;
+                if (cur->ai_family != AF_INET6) { prev = cur; continue; }
+                // 只摘链不 free：Darwin 每个节点独立分配，但逐个 free 依赖实现细节，
+                // 摘掉这点内存（每条几十字节）比赌实现安全得多。
+                if (prev) prev->ai_next = next; else *res = next;
+                cur->ai_next = NULL;
+                dropped++;
             }
+            if (dropped > 0 && gAddrLogLeft > 0) {
+                gAddrLogLeft--;
+                YTPLogLine("dns: %s 摘掉 %d 条 IPv6（走代理只能走 IPv4）", node, dropped);
+            }
+        }
+    }
+
+    for (struct addrinfo *ai = *res; ai; ai = ai->ai_next) {
+        if (ai->ai_family == AF_INET && ai->ai_addr) {
+            YTPRememberDomain(((struct sockaddr_in *)ai->ai_addr)->sin_addr, node);
         }
     }
     return r;
@@ -521,7 +626,9 @@ static BOOL ytp_write_slot(uintptr_t addr, void *value) {
     return YES;
 }
 
-static void ytp_scan_section(const struct section_64 *sect, intptr_t slide) {
+static int gHitLogLeft = 40;
+
+static void ytp_scan_section(const struct section_64 *sect, intptr_t slide, uint32_t imgIndex) {
     uint32_t type = sect->flags & SECTION_TYPE;
     if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) return;
     if (sect->size < sizeof(void *) || sect->size > (8u << 20)) return;
@@ -555,7 +662,19 @@ static void ytp_scan_section(const struct section_64 *sect, intptr_t slide) {
                 value = ytp_sign_for_slot(value);
                 if (!value) { gAuthBlocked++; break; }
             }
-            if (ytp_write_slot(base + k * sizeof(void *), value)) gPatched++;
+            if (ytp_write_slot(base + k * sizeof(void *), value)) {
+                gPatched++;
+                if (gHitLogLeft > 0) {
+                    gHitLogLeft--;
+                    const char *img   = _dyld_get_image_name(imgIndex);
+                    const char *slash = img ? strrchr(img, '/') : NULL;
+                    YTPLogLine("got: 命中 %s %s %s -> %s",
+                               slash ? slash + 1 : (img ? img : "?"),
+                               sect->sectname,
+                               gSpecs[s].name,
+                               auth ? "auth 槽" : "普通槽");
+                }
+            }
             break;
         }
     }
@@ -598,7 +717,7 @@ static void ytp_scan_image_at(uint32_t index) {
             if (need <= lc->cmdsize && seg->nsects <= 4096) {
                 const struct section_64 *sect = (const struct section_64 *)(seg + 1);
                 for (uint32_t j = 0; j < seg->nsects; j++) {
-                    ytp_scan_section(&sect[j], slide);
+                    ytp_scan_section(&sect[j], slide, index);
                 }
             }
         }
