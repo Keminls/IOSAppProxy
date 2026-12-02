@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -43,7 +44,8 @@
 #pragma mark - 任务结构
 
 typedef struct {
-    int                peer;    // socketpair 里我们这一端
+    int                peer;    // 我们这一端（App 那一端已经 dup2 到它的 fd 上）
+    BOOL               tcpPair; // 真的 TCP 回环对，还是退回的 AF_UNIX
     struct sockaddr_in origin;  // App 原本要连的本机代理端口（fail-open 用）
     ytp_hook_config    cfg;
 } ytp_lp_job;
@@ -53,6 +55,8 @@ typedef struct {
 static pthread_mutex_t gLpLock       = PTHREAD_MUTEX_INITIALIZER;
 static int             gLpActive     = 0;
 static int             gLpTotal      = 0;
+static int             gLpUnixPair   = 0;   // 退回 AF_UNIX 的次数（正常应为 0）
+static int             gLpEmptyClose = 0;   // 连上就关的次数
 static int             gLpFailStreak = 0;
 static time_t          gLpCoolUntil  = 0;
 static int             gLpLogLeft    = 80;
@@ -132,6 +136,77 @@ BOOL YTPIsLoopbackAddr(const struct sockaddr *addr) {
 static void ytp_lp_nosigpipe(int fd) {
     int on = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+}
+
+// 把连接的一对 fd 造成「本机 TCP 对」，而不是 socketpair(AF_UNIX)。
+//
+// 为什么必须用 TCP：1.6.1 的日志里 App 连上 127.0.0.1:1082 之后**同一毫秒就 close，
+// 一个字节都没写**。CFNetwork 建链之后立刻会干这几件事，AF_UNIX 全部做不了：
+//   · getpeername() 拿到的 sa_family 是 AF_UNIX，sin_port 是空的
+//   · setsockopt(TCP_NODELAY / TCP_KEEPALIVE / TCP_CONNECTIONTIMEOUT / TCP_NOTSUP...)
+//     一律返回 ENOPROTOOPT
+//   · getsockopt(TCP_CONNECTION_INFO) 同样失败
+// 任何一步失败它都会把这条连接判为不可用、立刻关掉，看起来就是「接管了但没流量」。
+//
+// 换成 127.0.0.1 上的真 TCP 对之后，App 手里的这个 fd 和自己 connect 出去的
+// socket 在属性上完全一致（只有对端端口是个临时端口，没人会去校验它）。
+static int ytp_lp_make_tcp_pair(int fam, int *peerOut) {
+    int lfd = socket(fam, SOCK_STREAM, 0);
+    if (lfd < 0) return -1;
+
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t sl;
+    if (fam == AF_INET6) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
+        a6->sin6_family = AF_INET6;
+        a6->sin6_addr   = in6addr_loopback;
+        a6->sin6_port   = 0;
+        sl = sizeof(*a6);
+    } else {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
+        a4->sin_family      = AF_INET;
+        a4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a4->sin_port        = 0;
+        sl = sizeof(*a4);
+    }
+
+    if (bind(lfd, (struct sockaddr *)&ss, sl) != 0) { close(lfd); return -1; }
+    if (listen(lfd, 8) != 0) { close(lfd); return -1; }
+
+    sl = sizeof(ss);
+    if (getsockname(lfd, (struct sockaddr *)&ss, &sl) != 0) { close(lfd); return -1; }
+
+    int cfd = socket(fam, SOCK_STREAM, 0);
+    if (cfd < 0) { close(lfd); return -1; }
+    ytp_lp_nosigpipe(cfd);
+    int one = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    if (connect(cfd, (struct sockaddr *)&ss, sl) != 0) {
+        close(cfd); close(lfd);
+        return -1;
+    }
+
+    int sfd = accept(lfd, NULL, NULL);
+    close(lfd);
+    if (sfd < 0) { close(cfd); return -1; }
+
+    ytp_lp_nosigpipe(sfd);
+    setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    *peerOut = sfd;
+    return cfd;
+}
+
+// 原 fd 的地址族（App 可能用 AF_INET6 双栈 socket 连 IPv4 回环，得照着造）
+static int ytp_lp_fd_family(int fd) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &sl) == 0 && ss.ss_family == AF_INET6) {
+        return AF_INET6;
+    }
+    return AF_INET;
 }
 
 static int ytp_lp_connect_timed(int fd, const struct sockaddr *sa, socklen_t sl, int timeoutSec) {
@@ -595,8 +670,19 @@ static void *ytp_lp_main(void *arg) {
                                       YTP_LP_FIRST_WAIT, 4, &why);
 
     if (headLen == 0) {
+        pthread_mutex_lock(&gLpLock);
+        int nth = ++gLpEmptyClose;
+        int unixPair = gLpUnixPair;
+        pthread_mutex_unlock(&gLpLock);
+
         if (why == 0) {
-            ytp_lp_log("App 连上就关掉了（没发数据）");
+            ytp_lp_log("App 连上就关掉了（没发数据，第 %d 次）", nth);
+            // 连着几次都这样，说明 App 拿到 fd 之后就判定这条连接不可用，
+            // 不是「它不想发」，而是它验了 socket 属性没通过。
+            if (nth == 3) {
+                ytp_lp_log("lp: 连续 3 次连上就关 → fd 被 App 判死了（pair=%s，退回 unix %d 次）",
+                           job->tcpPair ? "tcp" : "unix", unixPair);
+            }
             close(peer);
         } else {
             ytp_lp_log("等 %d 秒 App 没发任何数据，原样转发", YTP_LP_FIRST_WAIT);
@@ -708,32 +794,42 @@ int YTPLocalProxyTakeover(int fd, const struct sockaddr *addr, const ytp_hook_co
 
     int flags = fcntl(fd, F_GETFL, 0);
 
-    int sp[2] = { -1, -1 };
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
-        ytp_lp_finish();
-        return -1;
+    // 优先造真 TCP 对；万一本机回环不可用（极端情况）才退回 AF_UNIX，
+    // 退回的版本 CFNetwork 大概率还是不认，但总比直接失败强。
+    int peer = -1;
+    int appEnd = ytp_lp_make_tcp_pair(ytp_lp_fd_family(fd), &peer);
+    BOOL   tcpPair = (appEnd >= 0);
+    if (!tcpPair) {
+        int sp[2] = { -1, -1 };
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+            ytp_lp_finish();
+            return -1;
+        }
+        appEnd = sp[0];
+        peer   = sp[1];
     }
 
     // fd 号保持不变：App 那边的 poll / kqueue / dispatch_source 全部照旧
-    if (dup2(sp[0], fd) < 0) {
-        close(sp[0]); close(sp[1]);
+    if (dup2(appEnd, fd) < 0) {
+        close(appEnd); close(peer);
         ytp_lp_finish();
         return -1;
     }
-    close(sp[0]);
+    close(appEnd);
 
-    // 原来 fd 上的 O_NONBLOCK 得继承过来，否则 App 的读会阻塞在管道上
+    // 原来 fd 上的 O_NONBLOCK 得继承过来，否则 App 的读会阻塞在这条连接上
     if (flags >= 0) fcntl(fd, F_SETFL, flags);
     ytp_lp_nosigpipe(fd);
-    ytp_lp_nosigpipe(sp[1]);
+    ytp_lp_nosigpipe(peer);
 
     ytp_lp_job *job = (ytp_lp_job *)calloc(1, sizeof(ytp_lp_job));
     if (!job) {
-        close(sp[1]);
+        close(peer);
         ytp_lp_finish();
         return -1;
     }
-    job->peer = sp[1];
+    job->peer = peer;
+    job->tcpPair = tcpPair;
     memcpy(&job->origin, addr, sizeof(struct sockaddr_in));
     job->cfg = *cfg;
 
@@ -745,7 +841,7 @@ int YTPLocalProxyTakeover(int fd, const struct sockaddr *addr, const ytp_hook_co
     pthread_attr_destroy(&attr);
 
     if (rc != 0) {
-        close(sp[1]);
+        close(peer);
         free(job);
         ytp_lp_finish();
         return -1;
@@ -753,6 +849,7 @@ int YTPLocalProxyTakeover(int fd, const struct sockaddr *addr, const ytp_hook_co
 
     pthread_mutex_lock(&gLpLock);
     gLpTotal++;
+    if (!tcpPair) gLpUnixPair++;
     pthread_mutex_unlock(&gLpLock);
 
     return 0;

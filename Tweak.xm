@@ -58,7 +58,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.6.1"
+#define YTP_VERSION "1.6.2"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -348,8 +348,18 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
             errno = ECONNREFUSED;
             return -1;
         }
-        YTP_CONN_NOTE("conn: %s udp 直连", txt);
-        return orig_connect(fd, addr, len);
+        int r = orig_connect(fd, addr, len);
+        int e = errno;
+        if (dport == 53) {
+            // DNS：单独记结果。App 自己发 UDP DNS（Google 系会直连 8.8.8.8）
+            // 时，如果这步建不起来，后面就一个域名都解析不了 —— 界面全是骨架屏。
+            YTP_CONN_NOTE("conn: %s udp53 直连（%s）", txt,
+                          r == 0 ? "建链成功" : strerror(e));
+        } else {
+            YTP_CONN_NOTE("conn: %s udp 直连", txt);
+        }
+        errno = e;
+        return r;
     }
 
     // ---- 本机代理接管 ----
