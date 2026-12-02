@@ -3,6 +3,11 @@ name: Build
 on:
   push:
   workflow_dispatch:
+    inputs:
+      with_safe:
+        description: "同时构建安全模式包（只在排查闪退时需要）"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -31,12 +36,15 @@ jobs:
           ls -l out
 
       # 安全模式：一个字节都不 hook，只加载设置界面。
-      # 安全版不闪退、完整版闪退 → 问题在 hook 代码；
-      # 两个都闪退 → 问题在注入 / 签名，不在本工程。
+      # 最早是用来定位「注入就闪退」的：安全版正常 + 完整版闪退 = 问题在 hook 代码。
+      # 现在完整版能正常打开，默认就不构建了，省一半构建时间；
+      # 真要排查闪退时，在 Actions 页面手动 Run workflow 勾上 with_safe 即可。
       - name: Build safe-mode dylib
+        if: ${{ inputs.with_safe }}
         run: make clean && make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 SAFE_MODE=1
 
       - name: Collect safe-mode artifacts
+        if: ${{ inputs.with_safe }}
         run: |
           bash scripts/collect-artifacts.sh IOSAppProxy-safe
           ls -l out
