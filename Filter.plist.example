@@ -4,7 +4,7 @@
   TrollFools / LCSign / 轻松签 这类「直接往 App 二进制里写 LC_LOAD_DYLIB」的注入方式
   根本不读 Filter，注入到哪个 App 就只在哪个 App 生效，所以本工程默认不带这个文件。
 
-  要打包成 deb 并指定生效范围时，把本文件改名为 YTProxy.plist 再 build：
+  要打包成 deb 并指定生效范围时，工程里已经带了 IOSAppProxy.plist（同内容），改它的 bundle id 即可：
 
   只对指定 App 生效：
   { Filter = { Bundles = ( "com.google.ios.youtube", "com.tencent.xin" ); }; }

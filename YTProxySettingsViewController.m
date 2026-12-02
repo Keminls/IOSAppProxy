@@ -8,6 +8,7 @@
 
 #import "YTProxyConfig.h"
 #import "YTPGestureController.h"
+#import "YTPHookConfig.h"
 #import "YTPLog.h"
 #import "YTPRuntime.h"
 #import "YTPTunnel.h"
@@ -69,6 +70,14 @@ typedef NS_ENUM(NSInteger, YTPSection) {
     YTPSectionDiagnose,
     YTPSectionCount
 };
+
+static NSString *YTPHookScopeName(NSInteger scope) {
+    switch (scope) {
+        case YTP_SCOPE_OFF:  return @"关闭（不 hook）";
+        case YTP_SCOPE_MAIN: return @"仅主程序";
+        default:             return @"全部镜像";
+    }
+}
 
 static NSString *const kYTPTestTargetHost = @"www.youtube.com";
 static const uint16_t kYTPTestTargetPort   = 443;
@@ -224,6 +233,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     YTProxyConfig *cfg = [YTProxyConfig shared];
     cfg.enabled = sender.isOn;
     [cfg save];
+    YTPHookConfigPublish();
     if (sender.isOn) {
         YTPShowToast([NSString stringWithFormat:@"代理已开启 → %@", cfg.endpointDescription]);
     } else {
@@ -236,6 +246,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     YTProxyConfig *cfg = [YTProxyConfig shared];
     cfg.blockQUIC = sender.isOn;
     [cfg save];
+    YTPHookConfigPublish();
     YTPShowToast(sender.isOn ? @"已开启 QUIC 阻断" : @"已放行 QUIC（UDP 会直连）");
 }
 
@@ -262,9 +273,89 @@ static const uint16_t kYTPTestTargetPort   = 443;
     cfg.enabled  = self.enabledSwitch.isOn;
     cfg.blockQUIC = self.quicSwitch.isOn;
     [cfg save];
+    YTPHookConfigPublish();
 
     YTPShowToast([NSString stringWithFormat:@"已保存 %@，新连接立即生效", cfg.endpointDescription]);
     [self.tableView reloadData];
+}
+
+- (void)protocolTapped {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    NSInteger current = cfg.proxyType;
+
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"代理协议"
+                                            message:@"SOCKS5 是通用隧道协议；HTTP 代理走 CONNECT 隧道，适合只提供 HTTP 代理的机场 / 内网代理。"
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+
+    NSArray<NSString *> *names  = @[ @"SOCKS5", @"HTTP" ];
+    NSArray<NSNumber *> *values = @[ @(YTPProxyTypeSOCKS5), @(YTPProxyTypeHTTP) ];
+
+    __weak typeof(self) weakSelf = self;
+    for (NSUInteger i = 0; i < names.count; i++) {
+        NSInteger value = values[i].integerValue;
+        NSString *title = names[i];
+        if (value == current) title = [title stringByAppendingString:@"  ✓"];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            YTProxyConfig *c = [YTProxyConfig shared];
+            c.proxyType = value;
+            [c save];
+            YTPHookConfigPublish();
+            [weakSelf.tableView reloadData];
+            YTPShowToast([NSString stringWithFormat:@"协议已切换为 %@", value == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5"]);
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)scopeTapped {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    NSInteger current = cfg.hookScope;
+
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"Hook 范围"
+                                            message:@"代理要通过改写 App 的导入表才能生效。范围越大覆盖越全，但越容易和 App 本身的加固冲突；闪退时可以逐级收窄。"
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+
+    NSArray<NSString *> *names = @[ @"全部镜像（推荐）",
+                                    @"仅主程序（更稳，可能拦不全）",
+                                    @"关闭 hook（只留设置界面）" ];
+    NSArray<NSNumber *> *values = @[ @(YTP_SCOPE_ALL), @(YTP_SCOPE_MAIN), @(YTP_SCOPE_OFF) ];
+
+    __weak typeof(self) weakSelf = self;
+    for (NSUInteger i = 0; i < names.count; i++) {
+        NSInteger value = values[i].integerValue;
+        NSString *title = names[i];
+        if (value == current) title = [title stringByAppendingString:@"  ✓"];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            YTProxyConfig *c = [YTProxyConfig shared];
+            c.hookScope = value;
+            [c save];
+            YTPHookConfigPublish();
+            YTPHookRescan();
+            [weakSelf.tableView reloadData];
+            YTPShowToast([NSString stringWithFormat:@"Hook 范围：%@", YTPHookScopeName(value)]);
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)testTapped {
@@ -288,6 +379,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *result = YTPRunProxyTest(host, (uint16_t)port, user, password,
+                                           [YTProxyConfig shared].proxyType,
                                            kYTPTestTargetHost, kYTPTestTargetPort, 6.0);
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -311,6 +403,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
         [[YTProxyConfig shared] resetToDefaults];
+        YTPHookConfigPublish();
         [weakSelf loadFromStore];
         YTPShowToast(@"已恢复默认设置");
     }]];
@@ -348,8 +441,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case YTPSectionSwitch:   return 1;
-        case YTPSectionServer:   return 4;
-        case YTPSectionAdvanced: return 1;
+        case YTPSectionServer:   return 5;
+        case YTPSectionAdvanced: return 2;
         case YTPSectionDiagnose: return 3;
         default:                 return 0;
     }
@@ -375,7 +468,19 @@ static const uint16_t kYTPTestTargetPort   = 443;
     }
 
     if (indexPath.section == YTPSectionServer) {
-        switch (indexPath.row) {
+        if (indexPath.row == 0) {
+            YTProxyConfig *cfg = [YTProxyConfig shared];
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
+                                                           reuseIdentifier:nil];
+            cell.textLabel.font = [UIFont systemFontOfSize:16];
+            cell.textLabel.text = @"协议";
+            cell.detailTextLabel.text = (cfg.proxyType == YTPProxyTypeHTTP) ? @"HTTP" : @"SOCKS5";
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+
+        switch (indexPath.row - 1) {
             case 0:  return self.hostCell;
             case 1:  return self.portCell;
             case 2:  return self.userCell;
@@ -384,9 +489,23 @@ static const uint16_t kYTPTestTargetPort   = 443;
     }
 
     if (indexPath.section == YTPSectionAdvanced) {
-        return [self switchCellWithTitle:@"阻断 QUIC"
-                                  detail:@"拒掉 UDP 443，逼 App 回落 TCP"
-                                  toggle:self.quicSwitch];
+        if (indexPath.row == 0) {
+            return [self switchCellWithTitle:@"阻断 QUIC"
+                                      detail:@"拒掉 UDP 443，逼 App 回落 TCP"
+                                      toggle:self.quicSwitch];
+        }
+
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                       reuseIdentifier:nil];
+        cell.textLabel.font = [UIFont systemFontOfSize:16];
+        cell.textLabel.text = @"Hook 范围";
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
+        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.numberOfLines = 2;
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"当前：%@",
+                                     YTPHookScopeName([YTProxyConfig shared].hookScope)];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
     }
 
     if (indexPath.section == YTPSectionDiagnose) {
@@ -444,8 +563,19 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
     if (indexPath.section == YTPSectionServer) {
-        YTPFieldCell *cell = (YTPFieldCell *)[tableView cellForRowAtIndexPath:indexPath];
-        [cell.field becomeFirstResponder];
+        if (indexPath.row == 0) {
+            [self protocolTapped];
+            return;
+        }
+        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+        if ([cell isKindOfClass:[YTPFieldCell class]]) {
+            [((YTPFieldCell *)cell).field becomeFirstResponder];
+        }
+        return;
+    }
+
+    if (indexPath.section == YTPSectionAdvanced && indexPath.row == 1) {
+        [self scopeTapped];
         return;
     }
 
@@ -464,13 +594,20 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
 - (NSString *)footerTextForSection:(NSInteger)section {
     switch (section) {
-        case YTPSectionSwitch:
-            return [NSString stringWithFormat:@"App：%@\n引擎：%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
-                    YTPCurrentBundleID(), YTPHookSummary()];
+        case YTPSectionSwitch: {
+            NSString *summary = YTPHookSummary();
+            BOOL dead = [summary containsString:@"安全模式"] || [summary containsString:@"未挂载"];
+            return [NSString stringWithFormat:
+                    @"App：%@\nHook：%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
+                    YTPCurrentBundleID(), summary,
+                    dead ? @"\n⚠️ 本进程没有装上 hook，代理不会生效（只能测连通性）" : @""];
+        }
         case YTPSectionServer:
-            return @"服务器支持 IP 或域名；用户名、密码留空即无认证 SOCKS5。保存后只影响新建立的连接。";
+            return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。保存后只影响新建立的连接。",
+                    [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP（CONNECT 隧道）" : @"SOCKS5"];;
         case YTPSectionAdvanced:
-            return @"YouTube / Google 系 App 默认走 HTTP/3（UDP 443），不阻断会绕过代理直连。";
+            return [NSString stringWithFormat:@"YouTube / Google 系 App 默认走 HTTP/3（UDP 443），不阻断会绕过代理直连。\nHook 范围：%@ —— 关掉之后代理一定不生效，只保留设置界面。",
+                    YTPHookScopeName([YTProxyConfig shared].hookScope)];
         case YTPSectionDiagnose:
             return self.testResult ?: [NSString stringWithFormat:@"点「测试代理连通性」验证配置（经代理访问 %@:%u）。",
                                        kYTPTestTargetHost, (unsigned int)kYTPTestTargetPort];
@@ -560,10 +697,24 @@ static const uint16_t kYTPTestTargetPort   = 443;
 }
 
 - (NSString *)logText {
-    return [NSString stringWithFormat:@"日志：%@\n引擎：%@\n\n%@",
-            YTPLogFilePath() ?: @"（还没建立）",
-            YTPHookSummary(),
-            YTPLogTail(64 * 1024)];
+    NSString *text = [NSString stringWithFormat:
+        @"App：%@\n"
+         "引擎：%@\n"
+         "Hook 范围：%@\n"
+         "代理协议：%@\n"
+         "代理开关：%@\n"
+         "日志文件：%@\n"
+         "写失败的路径：\n%@\n"
+         "\n—— 日志 ——\n%@",
+        YTPCurrentBundleID(),
+        YTPHookSummary(),
+        YTPHookScopeName([YTProxyConfig shared].hookScope),
+        [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
+        [YTProxyConfig shared].enabled ? @"开" : @"关",
+        YTPLogFilePath() ?: @"（一个都没写成功，下面是内存缓冲）",
+        YTPLogPathAttempts(),
+        YTPLogTail(64 * 1024)];
+    return text;
 }
 
 - (void)copyTapped {

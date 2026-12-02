@@ -11,6 +11,7 @@
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -110,11 +111,13 @@ static BOOL ytp_read_all(int fd, void *buf, size_t len) {
 
 #pragma mark - SOCKS5
 
-BOOL YTPSocks5Handshake(int fd, const char *host, uint16_t port,
-                        NSString *user, NSString *pass) {
+BOOL YTPSocks5HandshakeC(int fd, const char *host, uint16_t port,
+                         const char *user, const char *pass) {
     if (!host || !host[0]) return NO;
 
-    BOOL useAuth = (user.length > 0);
+    const char *u = (user && user[0]) ? user : NULL;
+    const char *p = (pass && pass[0]) ? pass : "";
+    BOOL useAuth = (u != NULL);
 
     uint8_t greet[4];
     size_t glen = 0;
@@ -135,8 +138,6 @@ BOOL YTPSocks5Handshake(int fd, const char *host, uint16_t port,
 
     if (resp[1] == 0x02) {
         if (!useAuth) return NO;
-        const char *u = user.UTF8String;
-        const char *p = pass.UTF8String ?: "";
         size_t ul = strlen(u), pl = strlen(p);
         if (ul > 255 || pl > 255) return NO;
 
@@ -203,6 +204,114 @@ BOOL YTPSocks5Handshake(int fd, const char *host, uint16_t port,
     return YES;
 }
 
+BOOL YTPSocks5Handshake(int fd, const char *host, uint16_t port,
+                        NSString *user, NSString *pass) {
+    return YTPSocks5HandshakeC(fd, host, port, user.UTF8String, pass.UTF8String);
+}
+
+#pragma mark - HTTP 代理（CONNECT 隧道）
+
+static BOOL ytp_base64(const char *in, char *out, size_t cap) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (!in || !out) return NO;
+
+    size_t len  = strlen(in);
+    size_t need = ((len + 2) / 3) * 4 + 1;
+    if (cap < need) return NO;
+
+    const uint8_t *p = (const uint8_t *)in;
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16;
+        BOOL has2 = (i + 1 < len);
+        BOOL has3 = (i + 2 < len);
+        if (has2) v |= (uint32_t)p[i + 1] << 8;
+        if (has3) v |= (uint32_t)p[i + 2];
+
+        out[o++] = tbl[(v >> 18) & 0x3F];
+        out[o++] = tbl[(v >> 12) & 0x3F];
+        out[o++] = has2 ? tbl[(v >> 6) & 0x3F] : '=';
+        out[o++] = has3 ? tbl[v & 0x3F]        : '=';
+    }
+    out[o] = '\0';
+    return YES;
+}
+
+BOOL YTPHttpConnectHandshakeC(int fd, const char *host, uint16_t port,
+                              const char *user, const char *pass) {
+    if (!host || !host[0]) return NO;
+
+    char req[1024];
+    int n = 0;
+
+    if (user && user[0]) {
+        char cred[384];
+        snprintf(cred, sizeof(cred), "%s:%s", user, (pass && pass[0]) ? pass : "");
+
+        char b64[560];
+        if (!ytp_base64(cred, b64, sizeof(b64))) return NO;
+
+        n = snprintf(req, sizeof(req),
+                     "CONNECT %s:%u HTTP/1.1\r\n"
+                     "Host: %s:%u\r\n"
+                     "Proxy-Connection: keep-alive\r\n"
+                     "Proxy-Authorization: Basic %s\r\n"
+                     "\r\n",
+                     host, (unsigned int)port, host, (unsigned int)port, b64);
+    } else {
+        n = snprintf(req, sizeof(req),
+                     "CONNECT %s:%u HTTP/1.1\r\n"
+                     "Host: %s:%u\r\n"
+                     "Proxy-Connection: keep-alive\r\n"
+                     "\r\n",
+                     host, (unsigned int)port, host, (unsigned int)port);
+    }
+
+    if (n <= 0 || (size_t)n >= sizeof(req)) return NO;
+    if (!ytp_write_all(fd, req, (size_t)n)) return NO;
+
+    // 逐字节读到空行为止：多读一个字节都可能把后面的 TLS 数据吃掉，
+    // 而 socket 里没有 ungetc。
+    char line[256];
+    size_t used = 0;
+    int status = 0;
+    BOOL firstLine = YES;
+
+    for (;;) {
+        char c = 0;
+        ssize_t r = recv(fd, &c, 1, 0);
+        if (r != 1) return NO;
+
+        if (c != '\n') {
+            if (used + 1 < sizeof(line)) line[used++] = c;
+            continue;
+        }
+
+        if (used > 0 && line[used - 1] == '\r') used--;
+        line[used] = '\0';
+
+        if (firstLine) {
+            // 形如 "HTTP/1.1 200 Connection established"
+            const char *sp = strchr(line, ' ');
+            if (sp) status = atoi(sp + 1);
+            firstLine = NO;
+        }
+
+        if (used == 0) break;   // 空行 = 响应头结束
+        used = 0;
+    }
+
+    return (status >= 200 && status < 300);
+}
+
+BOOL YTPHandshakeC(int fd, NSInteger proxyType, const char *host, uint16_t port,
+                   const char *user, const char *pass) {
+    if (proxyType == YTPProxyTypeHTTP) {
+        return YTPHttpConnectHandshakeC(fd, host, port, user, pass);
+    }
+    return YTPSocks5HandshakeC(fd, host, port, user, pass);
+}
+
 #pragma mark - 一次性连通性测试
 
 // SO_SNDTIMEO 管不住 connect()：目标不可达且不回 RST 时，阻塞 connect 会卡几十秒，
@@ -257,6 +366,7 @@ static BOOL ytp_resolve_ipv4(const char *host, struct in_addr *out) {
 
 NSString *YTPRunProxyTest(NSString *proxyHost, uint16_t proxyPort,
                           NSString *user, NSString *pass,
+                          NSInteger proxyType,
                           NSString *targetHost, uint16_t targetPort,
                           NSTimeInterval timeout) {
     if (proxyHost.length == 0) return @"❌ 代理服务器为空";
@@ -302,14 +412,18 @@ NSString *YTPRunProxyTest(NSString *proxyHost, uint16_t proxyPort,
                 proxyHost, (unsigned int)proxyPort, strerror(e)];
     }
 
-    if (!YTPSocks5Handshake(fd, targetHost.UTF8String, targetPort, user, pass)) {
+    BOOL handshakeOK = YTPHandshakeC(fd, proxyType, targetHost.UTF8String, targetPort,
+                                     user.UTF8String, pass.UTF8String);
+    if (!handshakeOK) {
         close(fd);
-        return [NSString stringWithFormat:@"❌ 已连上 %@:%u，但握手/认证失败\n端口确认是 SOCKS5、账号密码是否正确",
-                proxyHost, (unsigned int)proxyPort];
+        return [NSString stringWithFormat:@"❌ 已连上 %@:%u，但 %@ 握手/认证失败\n确认端口对应的协议、账号密码是否正确",
+                proxyHost, (unsigned int)proxyPort,
+                proxyType == YTPProxyTypeHTTP ? @"HTTP 代理" : @"SOCKS5"];
     }
 
     close(fd);
     NSTimeInterval cost = ([NSDate timeIntervalSinceReferenceDate] - begin) * 1000.0;
-    return [NSString stringWithFormat:@"✅ 代理可用 %.0f ms（经 %@:%u 访问 %@:%u）",
-            cost, proxyHost, (unsigned int)proxyPort, targetHost, (unsigned int)targetPort];
+    return [NSString stringWithFormat:@"✅ 代理可用 %.0f ms（%@ 经 %@:%u 访问 %@:%u）",
+            cost, proxyType == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
+            proxyHost, (unsigned int)proxyPort, targetHost, (unsigned int)targetPort];
 }

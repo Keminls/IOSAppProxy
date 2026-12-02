@@ -1,6 +1,6 @@
-# AppProxy（原 YTProxy）— 给任意 App 单独挂 SOCKS5
+# IOSAppProxy（原 YTProxy）— 给任意 App 单独挂 SOCKS5 / HTTP 代理
 
-一个通用 dylib：**注入到哪个 App，就只接管那个 App 的 TCP 出站连接**，其余 App 完全不受影响（它们身上没有这个库）。默认值 `192.168.3.9:7891`，装完即生效；服务器、端口、账号密码可在 App 内随时改。
+一个通用 dylib：**注入到哪个 App，就只接管那个 App 的 TCP 出站连接**，其余 App 完全不受影响（它们身上没有这个库）。支持 **SOCKS5** 和 **HTTP（CONNECT 隧道）** 两种代理，可在 App 内随时切换。默认 `192.168.3.9:7891`（SOCKS5），装完默认是关闭状态，自己在界面里打开。
 
 关键点：**配置是每个 App 各存一份**的。因为偏好写在各 App 自己的沙盒里，所以同一个 dylib 注入到 YouTube 和 X，可以给它们配不同的代理服务器，互不干扰。
 
@@ -9,18 +9,19 @@
 | 文件 | 作用 |
 |---|---|
 | `Tweak.xm` | 入口：hook 引擎探测、connect/getaddrinfo/sendto/sendmsg 改写、初始化 |
-| `YTProxyConfig.h/.m` | 配置模型，读写每个 App 自己的 `com.ytproxy.prefs` |
+| `YTProxyConfig.h/.m` | 配置模型（协议 / 开关 / 服务器 / Hook 范围），读写每个 App 自己的 `com.ytproxy.prefs` |
+| `YTPHookConfig.h/.m` | 给 hook 用的**纯 C 配置快照**。hook 里绝不碰 ObjC / NSUserDefaults |
 | `YTPTunnel.h/.m` | SOCKS5 握手、IP→域名表、内网判断、连通性测试（hook 和界面共用） |
 | `YTPGestureController.h/.m` | 双指长按手势、设置界面弹出、toast |
 | `YTProxySettingsViewController.h/.m` | 设置界面：开关 / 服务器 / 高级 / 诊断 |
-| `YTPLog.h/.m` | 启动检查点日志，写 `<App 沙盒>/Library/Caches/ytproxy.log`，闪退后靠它定位 |
+| `YTPLog.h/.m` | 启动检查点日志，写 `<App 沙盒>/Library/Caches/IOSAppProxy.log`（路径会多级回退），闪退后靠它定位 |
 | `fishhook/fishhook.c/.h` | 上游源码，**v1.4.0 起不再参与编译**。iOS 15+ 的 chained fixups 会让它读越界，留着只作参考 |
-| `YTProxy.plist` | MobileSubstrate 的注入过滤。`make package` 打 deb 时**必须**有它，否则 staging 阶段直接报 `missing a filter property list` |
+| `IOSAppProxy.plist` | MobileSubstrate 的注入过滤。`make package` 打 deb 时**必须**有它，否则 staging 阶段直接报 `missing a filter property list` |
 | `Makefile` | Theos 构建脚本，arm64 + arm64e，iOS 14+ |
 | `control` | deb 元信息 |
 | `.github/workflows/build.yml` | 没有 Mac 就用 GitHub Actions 云端编译 |
 
-> 关于 `YTProxy.plist`：它**只影响 deb 的注入范围**，不影响 dylib。TrollFools / LCSign / 轻松签这类注入方式直接往 App 的 Mach-O 里写 `LC_LOAD_DYLIB`，根本不读 Filter——注入谁就只在谁里面加载。但 Theos 在 `make package` 时强制要求存在这个文件，所以必须留着。
+> 关于 `IOSAppProxy.plist`：它**只影响 deb 的注入范围**，不影响 dylib。TrollFools / LCSign / 轻松签这类注入方式直接往 App 的 Mach-O 里写 `LC_LOAD_DYLIB`，根本不读 Filter——注入谁就只在谁里面加载。但 Theos 在 `make package` 时强制要求存在这个文件，所以必须留着。
 >
 > 默认只写了 `com.google.ios.youtube`。想换成别的 App，改里面的 bundle id；留空数组 `() ` 等于全机接管所有 App 的 TCP，别那么干。
 
@@ -32,9 +33,9 @@
 2. 仓库页 → **Actions** → 左侧选 `Build` → 右上 **Run workflow**；
 3. 大约 3 分钟后，进这次 run 的页面，底部 **Artifacts** 下载 `dylib`；
 4. 解压后有这些产物：
-   - `YTProxy.dylib` ← 直接拿去注入（= `YTProxy-arm64.dylib`，App Store 版 App 用这个）
-   - `YTProxy-arm64.dylib` / `YTProxy-arm64e.dylib` ← 两个切片。App Store 版 App 是 arm64，系统 App 是 arm64e
-   - `YTProxy-safe-arm64.dylib` / `YTProxy-safe-arm64e.dylib` ← **安全模式**，完全不 hook，只挂设置界面，用来二分定位闪退
+   - `IOSAppProxy.dylib` ← 直接拿去注入（= `IOSAppProxy-arm64.dylib`）
+   - `IOSAppProxy-arm64.dylib` / `IOSAppProxy-arm64e.dylib` ← 两个切片。**iPhone XS 及以后的机型，App 进程是 arm64e，请用 arm64e 版**（用 arm64 版会「一处都没换上」，代理不生效）
+   - `IOSAppProxy-safe-arm64.dylib` / `IOSAppProxy-safe-arm64e.dylib` ← **安全模式**，完全不 hook，只挂设置界面，用来二分定位闪退
    - `*.deb` ← 越狱用（rootless）
 
 Actions 里跑的实际命令是：
@@ -61,8 +62,8 @@ make clean package FINALPACKAGE=1
 
 产物位置：
 
-- deb：`packages/com.keminl.ytproxy_1.1.0_iphoneos-arm.deb`
-- **dylib**：`.theos/obj/iphoneos.arm64/YTProxy.dylib`（arm64e 在 `.theos/obj/iphoneos.arm64e/`）
+- deb：`packages/com.keminl.iosappproxy_1.5.0_iphoneos-arm.deb`
+- **dylib**：`.theos/obj/iphoneos.arm64/IOSAppProxy.dylib`（arm64e 在 `.theos/obj/iphoneos.arm64e/`）
 - 想快速找：`find .theos/obj -name "*.dylib"`
 
 只想出 dylib、不要 deb：`make`（不带 package）。
@@ -74,7 +75,7 @@ v1.3.0 起工程里已经没有 Logos 语法（没有 `%hook` / `%ctor`），全
 ## 安装 / 注入
 
 **TrollFools（TrollStore，不越狱）**
-打开 TrollFools → 找到目标 App → 添加 → 选 `YTProxy.dylib` → 注入。App 右侧计数 +1 即成功。想再挂第二个 App，重复一遍即可。
+打开 TrollFools → 找到目标 App → 添加 → 选 `IOSAppProxy-arm64e.dylib`（较新机型）或 `IOSAppProxy-arm64.dylib` → 注入。App 右侧计数 +1 即成功。想再挂第二个 App，重复一遍即可。
 
 **越狱**
 Sileo 装 deb（注意：deb 方式需要 Filter，见下），或手动把 dylib 丢进
@@ -82,7 +83,7 @@ Sileo 装 deb（注意：deb 方式需要 Filter，见下），或手动把 dyli
 `/Library/MobileSubstrate/DynamicLibraries/`（rootful），然后 `ldrestart`。
 
 **deb 方式的注入范围**
-改 `YTProxy.plist` 里的 bundle id 数组即可（一个 App 写一个，可写多个）：
+改 `IOSAppProxy.plist` 里的 bundle id 数组即可（一个 App 写一个，可写多个）：
 
 ```xml
 { Filter = { Bundles = ( "com.google.ios.youtube", "com.tencent.xin" ); }; }
@@ -97,9 +98,9 @@ Sileo 装 deb（注意：deb 方式需要 Filter，见下），或手动把 dyli
 | 分组 | 内容 |
 |---|---|
 | 开关 | 「启用代理」一拨即生效；副标题显示当前生效的 `服务器:端口` 和开关状态 |
-| 代理服务器 | 服务器（IP 或域名）、端口、用户名、密码；改完点右上角「保存」 |
-| 高级 | 阻断 QUIC（拒掉 UDP 443，逼 YouTube 回落 TCP） |
-| 诊断 | 「测试代理连通性」会真的连一次代理并完成 SOCKS5 握手（默认访问 `www.youtube.com:443`），结果写在分组下方；「恢复默认设置」一键还原 |
+| 代理服务器 | **协议（SOCKS5 / HTTP）**、服务器（IP 或域名）、端口、用户名、密码；改完点右上角「保存」 |
+| 高级 | 阻断 QUIC（拒掉 UDP 443，逼 YouTube 回落 TCP）；**Hook 范围**（全部镜像 / 仅主程序 / 关闭） |
+| 诊断 | 「测试代理连通性」会按当前协议真的连一次代理并完成握手（默认访问 `www.youtube.com:443`），结果写在分组下方；「查看运行日志」带自检信息；「恢复默认设置」一键还原 |
 
 - 开关、QUIC 是**立即生效**的，只影响新建立的连接；已经建立的连接不会迁移，想彻底干净就杀掉 App 重开。
 - 服务器 / 端口 / 账号密码改完必须点「保存」。
@@ -114,9 +115,11 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 
 **注意优先级**：App 沙盒里有配置就用沙盒的，没有才读这个全局文件。所以想给所有 App 一个统一默认值，就放一个全局 plist；某个 App 一旦在设置界面里保存过，就用自己的那份，不会互相覆盖。
 
-## 改名
+## 名字
 
-想把 `YTProxy` 改成别的名字，改三处即可：`Makefile` 里的 `TWEAK_NAME`、`control` 里的 `Package`、以及 dylib 文件名。`Tweak.xm` 里的类名（`YTProxyConfig`）改不改都行，纯内部符号。
+v1.5.0 起对外名字统一成 **IOSAppProxy**：`Makefile` 的 `TWEAK_NAME`、deb 的 `Package` / `Name`、过滤 plist（`IOSAppProxy.plist`）、CI 产物（`IOSAppProxy-*.dylib`）、日志文件名（`IOSAppProxy.log`）。
+
+源码文件名仍是 `YTP*` 前缀（`Tweak.xm`、`YTProxyConfig.m`、`YTPTunnel.m` …），这是内部符号，不影响任何使用。想整体改名再改 `Makefile` 的 `TWEAK_NAME` 和 `control` 就行。
 
 ## 实现要点
 
@@ -126,13 +129,14 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 4. **绕过清单**：127/8、10/8、172.16/12、192.168/16、169.254/16、100.64/10、组播，以及代理服务器自身，全部直连，避免环路、避免把内网流量也塞进代理。
 5. **非阻塞 socket**：握手期间临时清 `O_NONBLOCK` 并设 3 秒收发超时，完成后恢复原标志，尽量不干扰上层 select/poll。
 6. **上下文隔离**：所有状态都是进程内的，不写系统级配置、不装 VPN、不建 utun，所以 App 的 VPN 检测（看接口列表）看不到任何东西。
-7. **手势入口不依赖 hook**：`UILongPressGestureRecognizer`（2 指、0.5 秒）挂在宿主 key window 上，`cancelsTouchesInView = NO` 且允许与 App 自己的手势并行，所以不会吃掉 App 的双指缩放 / 拖拽；没有 ElleKit 的 TrollStore 环境也能呼出设置。
+7. **HTTP 代理**：走 `CONNECT host:port HTTP/1.1` 隧道，有账号就带 `Proxy-Authorization: Basic base64(user:pass)`。读响应头是**逐字节**读到空行，因为 socket 没有 ungetc，多读一个字节就会把后面的 TLS 数据吃掉。非 2xx 视为失败，同样 fail-open 回落直连。
+8. **手势入口不依赖 hook**：`UILongPressGestureRecognizer`（2 指、0.5 秒）挂在宿主 key window 上，`cancelsTouchesInView = NO` 且允许与 App 自己的手势并行，所以不会吃掉 App 的双指缩放 / 拖拽；没有 ElleKit 的 TrollStore 环境也能呼出设置。
 
 ## 已知限制
 
 - **IPv6 不代理**：目标为 `AF_INET6` 时直接放行。有原生 IPv6 的网络可能被绕过。要堵死就在 `ytp_connect` 里对 v6 返回 `ENETUNREACH` 逼它回落 v4，或路由器关 v6。
 - **同步握手**：占用发起连接的线程，代理不通最多卡 3 秒；卡完会 `fail-open` 回落直连，不会把 App 网络打死。
-- **只管 TCP**：原生 UDP 业务（游戏、BT）不代理。
+- **只管 TCP**：原生 UDP 业务（游戏、BT）不代理。HTTP 代理只做 CONNECT 隧道（HTTPS / 任意 TCP 都能穿），不做 absolute-URI 形式的明文转发。
 - **不再依赖 Substrate/ElleKit 加载**：v1.2.0 起不链接 `libsubstrate`，改为运行时 `dlopen` 探测 ElleKit / Substrate / libhooker。找不到 hook 引擎时只打日志、不接管网络，**不会再闪退**。这也顺带解决了「注入器只搬 dylib 不搬依赖 → dyld 找不到 libsubstrate → App 秒退」这个最常见的坑。
 - **密码明文**：prefs plist 里是明文，别截图外发。
 
@@ -141,7 +145,7 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 | 环境 | 能不能用 | 走哪条路 |
 |---|---|---|
 | 越狱设备（Dopamine / palera1n 等） | ✅ 完整功能 | ElleKit 提供 `MSHookFunction`，inline hook 全覆盖 |
-| TrollStore + TrollFools（iOS ≤ 17.0） | ⚠️ 能用，功能打折 | 没有 hook 引擎，退回「Mach-O 槽位重绑定」（扫 `__got` / `__auth_got`，兼容 iOS 15+ 的 chained fixups）。能覆盖所有把符号走了导入表的调用；arm64e 的认证指针槽位会跳过 |
+| TrollStore + TrollFools（iOS ≤ 17.0） | ⚠️ 能用，功能打折 | 没有 hook 引擎，退回「Mach-O 槽位重绑定」（扫 `__got` / `__auth_got`，兼容 iOS 15+ 的 chained fixups）。能覆盖所有把符号走了导入表的调用。**arm64e 进程请注入 arm64e 切片**，否则认证槽位没法签名，一处也换不上 |
 | 自签重打包（Sideloadly / Esign） | ⚠️ 同上 | 注入后重签 IPA，同样走槽位重绑定 |
 | iOS 18 及以上 | ❌ TrollStore 不可用 | 官方注入链路已经没了，只能自签重打包，或等越狱 |
 
@@ -154,29 +158,29 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 v1.4.0 起，dylib 一进构造函数就把检查点写进 App 自己的沙盒：
 
 ```
-<App 容器>/Library/Caches/ytproxy.log
+<App 容器>/Library/Caches/IOSAppProxy.log
 ```
 
-用 Filza 打开 `/var/mobile/Containers/Data/Application/`，按修改时间找最新的那个目录，进去看 `Library/Caches/ytproxy.log`。
+用 Filza 打开 `/var/mobile/Containers/Data/Application/`，按修改时间找最新的那个目录，进去看 `Library/Caches/IOSAppProxy.log`。
 或者进 App 后双指长按 →「诊断」→「查看运行日志」→「复制」。
 
 | 日志情况 | 结论 |
 |---|---|
 | 文件根本不存在 | dylib 没被加载。问题在注入 / 签名 / 架构，跟代码无关 |
-| 开头有 `==== YTProxy 启动 ====`，停在某个 `ctor:` 行 | 就死在那一行，按最后一行定位 |
+| 开头有 `==== IOSAppProxy 1.5.0 启动 ====`，停在某个 `ctor:` 行 | 就死在那一行，按最后一行定位 |
 | 有 `ctor: 初始化结束`，之后才崩 | 已经起来过了，问题在 hook 生效后对 App 的影响 |
-| 有 `ui: 手势已就绪` | 启动流程全通，后面的崩溃跟加载无关 |
+| 有 `ui: 手势已就绪` / `ui: 引擎=...` | 启动流程全通，后面的崩溃跟加载无关 |
 
 ### 第二步：用安全模式二分（最快的一步）
 
 Actions 产物里现在有两个：
 
-- `YTProxy-arm64.dylib`：完整版，带 hook
-- `YTProxy-safe-arm64.dylib`：安全模式，**一个字节都不 hook**，只挂设置界面
+- `IOSAppProxy-arm64e.dylib`：完整版，带 hook
+- `IOSAppProxy-safe-arm64e.dylib`：安全模式，**一个字节都不 hook**，只挂设置界面
 
 | 安全版 | 完整版 | 结论 |
 |---|---|---|
-| 不闪退 | 闪退 | hook 代码的问题，把 `ytproxy.log` 贴出来 |
+| 不闪退 | 闪退 | hook 代码的问题，把 `IOSAppProxy.log` 贴出来 |
 | 闪退 | 闪退 | 注入 / 签名 / 依赖的问题，别在代码里找 |
 
 ### 第三步：看 .ips
@@ -189,7 +193,7 @@ Actions 产物里现在有两个：
 | `invalid code signature` / `Code Signature Invalid` | 注入后没重签 | TrollFools 重新注入让它自己签；自签重打包记得勾签名 |
 | `EXC_BAD_ACCESS` 落在 `dyld` / `_dyld_start`，且日志文件为空 | 加载阶段就崩了 | 依赖 / 签名 / 架构问题 |
 | `EXC_CRASH (SIGKILL)`，`termination reason: 0x8badf00d` | 启动超时被看门狗杀掉 | 最常见原因是代理不可达，把每条连接堵住拖垮启动。v1.4.0 已改默认关闭 + 3 秒超时 + 失败回落直连 |
-| 调用栈里有 `ytp_connect` / `ytp_getaddrinfo` | 钩子逻辑问题 | 把栈和 `ytproxy.log` 一起贴出来 |
+| 调用栈里有 `ytp_connect` / `ytp_getaddrinfo` | 钩子逻辑问题 | 把栈和 `IOSAppProxy.log` 一起贴出来 |
 
 ### 卡在「起不来」时的一键急救
 
@@ -204,26 +208,45 @@ v1.4.0 之后一般用不上这招——代理连不上会 `fail-open` 直接回
 ## 调试
 
 ```bash
-log stream --predicate 'eventMessage CONTAINS "YTProxy"' --level debug
+log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 ```
 
 正常应看到：
 
 ```
-[YTProxy] ==== YTProxy 启动 ====
-[YTProxy] ctor: 配置 host=192.168.3.9 port=7891 enabled=0 blockQUIC=1
-[YTProxy] hook: 没有 inline hook 引擎，改用槽位重绑定
-[YTProxy] got: 扫描 168 个镜像，替换 12 个槽位，跳过认证指针 0 个
-[YTProxy] ctor: 引擎=槽位重绑定（12 处）
-[YTProxy] ctor: 初始化结束
-[YTProxy] ui: 手势已挂到 com.google.ios.youtube 的 key window
+[IOSAppProxy] ==== IOSAppProxy 1.5.0 启动 ====
+[IOSAppProxy] ctor: pid=1234 safeMode=0 mainThread=1
+[IOSAppProxy] ctor: 初始化结束
+[IOSAppProxy] ui: 配置 enabled=1 scope=全部镜像 type=socks5 host=192.168.3.9 port=7891
+[IOSAppProxy] hook: 开始安装（范围=全部镜像 enabled=1 socks5 192.168.3.9:7891）
+[IOSAppProxy] hook: 没有 inline hook 引擎，改用槽位重绑定
+[IOSAppProxy] got: 扫描 168 个镜像，替换 12 处，认证段 6 个，认证槽位跳过 0 个
+[IOSAppProxy] ui: 引擎=槽位重绑定（12 处）
+[IOSAppProxy] ui: 手势已就绪
 ```
 
-看到 `引擎=未挂载` 说明这个环境不允许改写导入表（例如 arm64e 系统 App 的 `__auth_got`），代理不会生效，但界面还能用。
+看到 `引擎=未挂载` 说明一处都没换上，代理不会生效（界面还能用）。最常见的两种原因：
+
+- `got: 命中的都是 arm64e 认证槽位` → 注入的是 arm64 版 dylib，换 `IOSAppProxy-arm64e.dylib`；
+- 镜像里根本没有可改写的导入槽位（App 用了静态链接或自己的网络栈）→ 把「Hook 范围」改成「全部镜像」再试。
 
 连不上按这个顺序查：手机能否直连代理（`nc -vz 192.168.3.9 7891`）→ 代理是否允许局域网接入（Clash 系注意"允许局域网连接"开关）→ 是否只监听 127.0.0.1 → 改完配置有没有杀掉 App 重开（已建立的连接不会迁移）。
 
 ## 更新记录
+
+### v1.5.0
+
+- **改名 IOSAppProxy**：`TWEAK_NAME`、deb 的 `Package`/`Name`、过滤 plist、CI 产物、日志文件名全部跟着改。源码文件名保留 `YTP*`（内部符号，无影响）。
+- **新增 HTTP 代理**：设置界面「代理服务器 → 协议」可选 **SOCKS5 / HTTP**。HTTP 走 `CONNECT host:port HTTP/1.1`，带 `Proxy-Authorization: Basic`，逐字节读响应头（不会把后面的 TLS 数据吃掉）。
+- **修「完整版注入就闪退」**，四刀：
+  1. 构造函数只写日志，装 hook 延后到主队列 —— 不在 dyld 初始化阶段碰 UIKit。
+  2. hook 里只读**纯 C 配置快照**，不再在 `connect` / `sendmsg` 里读 `NSUserDefaults`（那会走 cfprefsd 的 XPC，而 XPC 自己又发包，等于在自己的钩子里再进一次网络栈）。
+  3. 扫 Mach-O 全部改成 `mach_vm_read_overwrite`（内核拷副本），地址算错只会返回失败，不会 `EXC_BAD_ACCESS`。
+  4. 不再用 `_dyld_register_func_for_add_image`（dyld 持锁时回调里做 `vm_protect` 不安全），改成主队列定时补扫。
+- **新增「Hook 范围」**：全部镜像 / 仅主程序 / 关闭。闪退时不用换 dylib，直接收窄范围就能定位。
+- **日志更抗造**：`~/Library/Caches` → `~/Documents` → `~` → tmp → `/var/mobile/Library/Caches` 依次尝试并 `mkdir -p`；全都写不进去时保留 64KB 内存缓冲，设置界面照样能看。日志文件名 `IOSAppProxy.log`。
+- **设置界面自检**：「查看运行日志」顶部会打出 App / 引擎 / Hook 范围 / 协议 / 日志文件路径 / 写失败的路径，截图就能定位环境问题。
+- **界面提示**：引擎是「安全模式」「未挂载」时，开关分组下面会明确写「代理不会生效」。
 
 ### v1.4.0
 

@@ -34,6 +34,8 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         // 启动阶段很容易被看门狗判定无响应直接杀掉（表现就是「打开就闪退」）。
         _enabled            = NO;
         _blockQUIC          = YES;
+        _proxyType          = YTPProxyTypeSOCKS5;
+        _hookScope          = YTP_SCOPE_ALL;
     }
     return self;
 }
@@ -56,6 +58,10 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         if (dict[@"password"])           _password           = [dict[@"password"] description];
         if (dict[@"enabled"])            _enabled            = [dict[@"enabled"] boolValue];
         if (dict[@"blockQUIC"])          _blockQUIC          = [dict[@"blockQUIC"] boolValue];
+        if (dict[@"proxyType"])          _proxyType          = [dict[@"proxyType"] integerValue];
+        if (_proxyType != YTPProxyTypeSOCKS5 && _proxyType != YTPProxyTypeHTTP) _proxyType = YTPProxyTypeSOCKS5;
+        if (dict[@"hookScope"])          _hookScope          = [dict[@"hookScope"] integerValue];
+        if (_hookScope < YTP_SCOPE_OFF || _hookScope > YTP_SCOPE_ALL) _hookScope = YTP_SCOPE_ALL;
     }
 }
 
@@ -67,7 +73,9 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
                   @"username":           _username ?: @"",
                   @"password":           _password ?: @"",
                   @"enabled":            @(_enabled),
-                  @"blockQUIC":          @(_blockQUIC) };
+                  @"blockQUIC":          @(_blockQUIC),
+                  @"proxyType":          @(_proxyType),
+                  @"hookScope":          @(_hookScope) };
     }
     NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:YTPPrefsSuiteName];
     for (NSString *key in dict) {
@@ -84,6 +92,8 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         _password           = @"";
         _enabled            = NO;   // 默认状态是「关闭」，恢复默认自然也是关闭
         _blockQUIC          = YES;
+        _proxyType          = YTPProxyTypeSOCKS5;
+        _hookScope          = YTP_SCOPE_ALL;
     }
     [self save];
 }

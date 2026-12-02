@@ -22,4 +22,8 @@ FOUNDATION_EXPORT BOOL YTPGestureAvailable(void);
 /// 临时关掉本线程的 hook 拦截（给「测试连接」用，避免自己连自己被改写）
 FOUNDATION_EXPORT void YTPSetBypassHook(BOOL bypass);
 
+/// 重新扫描「还没扫过」的镜像。
+/// 改完「Hook 范围」后调用一次就能生效；走 inline hook 时这个函数什么都不做。
+FOUNDATION_EXPORT void YTPHookRescan(void);
+
 NS_ASSUME_NONNULL_END

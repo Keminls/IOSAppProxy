@@ -20,11 +20,21 @@ jobs:
         run: |
           mkdir -p out
           cp packages/*.deb out/ 2>/dev/null || true
-          # arm64 和 arm64e 分别留一份：App Store 版 App 用 arm64，系统 App 用 arm64e
-          for f in $(find .theos/obj -name "YTProxy.dylib"); do
-            arch=$(basename $(dirname "$f"))
-            cp "$f" "out/YTProxy-${arch}.dylib"
+          # 按 lipo 里真实存在的架构切片，文件名直接对应架构：
+          #   IOSAppProxy-arm64.dylib   ← App Store 版 App（绝大多数）
+          #   IOSAppProxy-arm64e.dylib  ← arm64e 进程里的 App（A12 及以后机型）
+          seen=""
+          for f in $(find .theos -name "IOSAppProxy.dylib" 2>/dev/null); do
+            id=$(shasum "$f" | cut -d' ' -f1)
+            case "$seen" in *"$id"*) continue;; esac
+            seen="$seen $id"
+            for a in $(lipo -archs "$f"); do
+              lipo -thin "$a" "$f" -output "out/IOSAppProxy-$a.dylib"
+            done
           done
+          if [ -f out/IOSAppProxy-arm64.dylib ]; then
+            cp out/IOSAppProxy-arm64.dylib out/IOSAppProxy.dylib
+          fi
           ls -l out
 
       # 安全模式：一个字节都不 hook，只加载设置界面。
@@ -35,13 +45,15 @@ jobs:
 
       - name: Collect safe-mode artifacts
         run: |
-          for f in $(find .theos/obj -name "YTProxy.dylib"); do
-            arch=$(basename $(dirname "$f"))
-            cp "$f" "out/YTProxy-safe-${arch}.dylib"
+          seen=""
+          for f in $(find .theos -name "IOSAppProxy.dylib" 2>/dev/null); do
+            id=$(shasum "$f" | cut -d' ' -f1)
+            case "$seen" in *"$id"*) continue;; esac
+            seen="$seen $id"
+            for a in $(lipo -archs "$f"); do
+              lipo -thin "$a" "$f" -output "out/IOSAppProxy-safe-$a.dylib"
+            done
           done
-          if [ -f out/YTProxy-arm64.dylib ]; then
-            cp out/YTProxy-arm64.dylib out/YTProxy.dylib
-          fi
           ls -l out
 
       - name: Inspect dylib
@@ -59,6 +71,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: YTProxy
+          name: IOSAppProxy
           path: out
           if-no-files-found: error

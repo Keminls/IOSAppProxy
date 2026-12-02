@@ -2,21 +2,25 @@
 //  Tweak.xm
 //  把 connect / getaddrinfo / sendto / sendmsg 改写成 SOCKS5 隧道。
 //
-//  启动流程按「可追踪 + 可降级」设计：
-//   1) 构造函数只做最小动作，每一步都写日志（Library/Caches/ytproxy.log），
-//      闪退后能直接看出死在第几行，不用猜。
-//   2) 默认配置是「代理关闭」（enabled = NO）。注入进去第一次打开 App 完全直连，
-//      不会因为默认填的那个内网 IP 连不上而把 App 的网络全部打死。
-//   3) 代理连不上 / 握手失败 → fail-open 回落直连，宁可不走代理也不能让 App 断网。
-//   4) 没有 inline hook 引擎时不再用 facebook fishhook：iOS 15+ 的 Mach-O 用
-//      chained fixups，老 fishhook 读 `__la_symbol_ptr` 的间接符号表会越界，
-//      在启动阶段就是 EXC_BAD_ACCESS。改成直接扫 __got / __auth_got 槽位替换。
+//  v1.5.0 的设计前提：**启动阶段绝对不能崩**，所以：
+//   1) 构造函数只写日志，不碰 UIKit、不读 NSUserDefaults、不装 hook。
+//      装 hook 延后到主队列（App 已经起来之后）。
+//   2) hook 里不碰任何 ObjC 对象，只读 YTPHookConfig 的纯 C 快照。
+//      否则会在 XPC 自己发包时递归进 cfprefsd，轻则卡顿重则死锁。
+//   3) 扫 Mach-O 一律用 mach_vm_read_overwrite：读的是内核拷出来的副本，
+//      地址算错了也只是返回失败，不会 EXC_BAD_ACCESS。
+//   4) 没有 inline hook 引擎时的兜底：改 __got / __auth_got 槽位。
+//      不再用 facebook fishhook（iOS 15+ 的 chained fixups 会让它越界）。
+//   5) hook 范围可配（全部镜像 / 仅主程序 / 关闭）。出问题可以自己收窄，
+//      不需要换 dylib 重新注入。
 //
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+
 #import <dlfcn.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/getsect.h>
@@ -27,6 +31,7 @@
 
 #import "YTProxyConfig.h"
 #import "YTPGestureController.h"
+#import "YTPHookConfig.h"
 #import "YTPLog.h"
 #import "YTPRuntime.h"
 #import "YTPTunnel.h"
@@ -34,6 +39,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -43,15 +49,19 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-// 安全模式：一个字节都不 hook，只加载设置界面。
-// 用来区分「注入/签名问题」和「hook 代码问题」——安全模式还闪退就不是代码的锅。
 #ifndef YTP_SAFE_MODE
 #define YTP_SAFE_MODE 0
 #endif
 
+#define YTP_VERSION "1.5.0"
+
+#ifndef S_ATTR_AUTHENTICATED
+#define S_ATTR_AUTHENTICATED 0x80000000u
+#endif
+
 #pragma mark - 运行期状态
 
-static NSString *g_engineName = @"未挂载";
+static NSString *g_engineName   = @"未挂载";
 static NSString *g_engineDetail = @"";
 
 NSString *YTPHookEngineName(void)  { return g_engineName; }
@@ -62,11 +72,16 @@ NSString *YTPHookSummary(void) {
     return [NSString stringWithFormat:@"%@（%@）", g_engineName, g_engineDetail];
 }
 
+static NSString *ytp_scope_name(int scope) {
+    switch (scope) {
+        case YTP_SCOPE_OFF:  return @"关闭";
+        case YTP_SCOPE_MAIN: return @"仅主程序";
+        default:             return @"全部镜像";
+    }
+}
+
 #pragma mark - Hook 引擎（运行时解析，不硬依赖 libsubstrate）
 
-// 关键点：不链接 substrate。注入器只搬 dylib、不搬依赖，
-// 一旦 dyld 找不到 /var/jb/usr/lib/libsubstrate.dylib，App 会直接闪退，
-// 连日志都来不及打。所以改成运行时 dlopen + dlsym，找不到就安静退出。
 typedef void (*ytp_MSHookFunction_t)(void *symbol, void *replace, void **result);
 
 static ytp_MSHookFunction_t pMSHookFunction = NULL;
@@ -93,15 +108,14 @@ static BOOL ytp_resolve_hook_engine(void) {
     return (pMSHookFunction != NULL);
 }
 
-#pragma mark - connect / getaddrinfo / sendto / sendmsg 挂钩
+#pragma mark - 原函数指针
 
-static int (*orig_connect)(int, const struct sockaddr *, socklen_t);
-static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
-static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
-static ssize_t (*orig_sendmsg)(int, const struct msghdr *, int);
+static int     (*orig_connect)(int, const struct sockaddr *, socklen_t) = NULL;
+static int     (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
+static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
+static ssize_t (*orig_sendmsg)(int, const struct msghdr *, int) = NULL;
 
-// 线程级重入闸门：钩子里读配置会走 cfprefsd 的 XPC，
-// 而 XPC 自己又调 sendmsg/sendto，不挡住就是无限递归 + dispatch_once 死锁。
+// 线程级重入闸门：hook 里任何可能回到网络栈的动作都要挡住
 static __thread int t_in_ytp = 0;
 
 void YTPSetBypassHook(BOOL bypass) {
@@ -111,10 +125,11 @@ void YTPSetBypassHook(BOOL bypass) {
 // ---- fail-open 计数（日志别刷屏）----
 static int gFailOpenCount = 0;
 
-// 带超时的 connect。注意：SO_SNDTIMEO 管不住 connect()，
-// 一个不可达但对端不回 RST 的地址能让阻塞 connect 卡几十秒（内核默认 ~75s），
-// App 启动阶段被这么卡一下就会被看门狗判无响应直接杀掉。
-// 所以统一走「非阻塞 connect + poll 超时 + SO_ERROR」，最后把 fd 的原有标志还原。
+#pragma mark - 带超时的 connect
+
+// 注意：SO_SNDTIMEO 管不住 connect()。目标不可达又没人回 RST 时，
+// 阻塞 connect 会卡到内核默认超时（~75s），启动阶段被这么卡一下就是
+// 看门狗 SIGKILL + 0x8badf00d，表现就是「点开图标闪一下没了」。
 static BOOL ytp_connect_timeout(int fd, const struct sockaddr *addr, socklen_t len, int timeoutSec) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -148,8 +163,8 @@ static BOOL ytp_connect_timeout(int fd, const struct sockaddr *addr, socklen_t l
     return YES;
 }
 
-// 新建一个 socket 连到原始目标，成功后再 dup2 覆盖回原 fd。
-// 原来的 fd 已经连过代理（失败），在 BSD 上复用同一个 fd 重连不可靠。
+// 新建 socket 连原目标，成功后再 dup2 覆盖回原 fd。
+// 原 fd 已经连过代理（失败），BSD 上复用同一个 fd 重连不可靠。
 static int ytp_connect_direct(int fd, const struct sockaddr *addr, socklen_t len,
                               int fdFlags, int timeoutSec) {
     int nfd = socket(addr->sa_family, SOCK_STREAM, 0);
@@ -181,6 +196,104 @@ static int ytp_fail_open(int fd, const struct sockaddr *addr, socklen_t len, int
     return ytp_connect_direct(fd, addr, len, fdFlags, 5);
 }
 
+#pragma mark - Hook 实现
+
+static BOOL ytp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in *out) {
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port   = htons(cfg->port);
+    if (!cfg->host[0]) return NO;
+    if (inet_pton(AF_INET, cfg->host, &out->sin_addr) == 1) return YES;
+
+    if (!orig_getaddrinfo) return NO;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (orig_getaddrinfo(cfg->host, NULL, &hints, &res) != 0 || !res) return NO;
+    out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+    return YES;
+}
+
+static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) {
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+
+    if (!addr) return orig_connect(fd, addr, len);
+    if (cfg.scope <= YTP_SCOPE_OFF) return orig_connect(fd, addr, len);
+    if (!cfg.ready || !cfg.enabled) return orig_connect(fd, addr, len);
+    if (addr->sa_family != AF_INET) return orig_connect(fd, addr, len);  // IPv6 暂直连
+
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+    uint16_t dport = ntohs(sin->sin_port);
+    struct in_addr dst = sin->sin_addr;
+
+    int type = SOCK_STREAM;
+    socklen_t tl = sizeof(type);
+    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl);
+
+    if (type == SOCK_DGRAM) {
+        // 拒掉 QUIC，逼客户端回落 TCP
+        if (cfg.blockQUIC && dport == 443) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
+        return orig_connect(fd, addr, len);
+    }
+
+    struct sockaddr_in paddr;
+    if (!ytp_resolve_proxy(&cfg, &paddr)) return orig_connect(fd, addr, len);
+
+    // 连代理自身 / 局域网 / 回环，一律直连
+    if (paddr.sin_addr.s_addr == dst.s_addr) return orig_connect(fd, addr, len);
+    if (YTPAddressIsLocal(dst))              return orig_connect(fd, addr, len);
+
+    char domain[256];
+    if (!YTPLookupDomain(dst, domain, sizeof(domain))) {
+        if (!inet_ntop(AF_INET, &dst, domain, sizeof(domain))) return orig_connect(fd, addr, len);
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    BOOL wasNonBlocking = (flags >= 0) && ((flags & O_NONBLOCK) != 0);
+    if (wasNonBlocking) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+
+    if (!ytp_connect_timeout(fd, (struct sockaddr *)&paddr, sizeof(paddr), 3)) {
+        if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
+        return ytp_fail_open(fd, addr, len, flags);
+    }
+
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (!YTPHandshakeC(fd, cfg.type, domain, dport, cfg.user, cfg.pass)) {
+        if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
+        errno = ECONNREFUSED;
+        return ytp_fail_open(fd, addr, len, flags);
+    }
+
+    struct timeval none = { 0, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none));
+    if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
+
+    return 0;
+}
+
+static int ytp_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (!orig_connect) {
+        for (int i = 0; i < 200 && !orig_connect; i++) usleep(500);
+        if (!orig_connect) { errno = EAGAIN; return -1; }
+    }
+    if (t_in_ytp) return orig_connect(fd, addr, len);
+    t_in_ytp = 1;
+    int r = ytp_connect_impl(fd, addr, len);
+    t_in_ytp = 0;
+    return r;
+}
+
 static int ytp_getaddrinfo_impl(const char *node, const char *service,
                                 const struct addrinfo *hints, struct addrinfo **res) {
     int r = orig_getaddrinfo(node, service, hints, res);
@@ -207,104 +320,12 @@ static int ytp_getaddrinfo(const char *node, const char *service,
     return r;
 }
 
-static BOOL ytp_resolve_proxy(YTProxyConfig *cfg, struct sockaddr_in *out) {
-    memset(out, 0, sizeof(*out));
-    out->sin_family = AF_INET;
-    out->sin_port   = htons(cfg.port);
-    if (inet_pton(AF_INET, cfg.host.UTF8String, &out->sin_addr) == 1) return YES;
-
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo *res = NULL;
-    if (!orig_getaddrinfo) return NO;
-    if (orig_getaddrinfo(cfg.host.UTF8String, NULL, &hints, &res) != 0 || !res) return NO;
-    out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-    freeaddrinfo(res);
-    return YES;
-}
-
-static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) {
-    YTProxyConfig *cfg = [YTProxyConfig shared];
-    if (!cfg.enabled || !addr) return orig_connect(fd, addr, len);
-    if (addr->sa_family != AF_INET) return orig_connect(fd, addr, len);  // IPv6 暂直连
-
-    const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-    uint16_t dport = ntohs(sin->sin_port);
-    struct in_addr dst = sin->sin_addr;
-
-    int type = SOCK_STREAM;
-    socklen_t tl = sizeof(type);
-    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl);
-
-    if (type == SOCK_DGRAM) {
-        // 拒掉 QUIC，逼客户端回落 TCP
-        if (cfg.blockQUIC && dport == 443) {
-            errno = ECONNREFUSED;
-            return -1;
-        }
-        return orig_connect(fd, addr, len);
-    }
-
-    struct sockaddr_in paddr;
-    if (!ytp_resolve_proxy(cfg, &paddr)) return orig_connect(fd, addr, len);
-
-    // 连代理自身 / 局域网 / 回环，一律直连
-    if (paddr.sin_addr.s_addr == dst.s_addr) return orig_connect(fd, addr, len);
-    if (YTPAddressIsLocal(dst))              return orig_connect(fd, addr, len);
-
-    char domain[256];
-    if (!YTPLookupDomain(dst, domain, sizeof(domain))) {
-        if (!inet_ntop(AF_INET, &dst, domain, sizeof(domain))) return orig_connect(fd, addr, len);
-    }
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    BOOL wasNonBlocking = (flags >= 0) && ((flags & O_NONBLOCK) != 0);
-    if (wasNonBlocking) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-
-    // 连代理本身也走带超时的版本：阻塞 connect 到不可达地址会卡几十秒
-    if (!ytp_connect_timeout(fd, (struct sockaddr *)&paddr, sizeof(paddr), 3)) {
-        if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
-        return ytp_fail_open(fd, addr, len, flags);
-    }
-
-    // 握手阶段用 3 秒收发超时，别把发起连接的线程吊太久
-    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    if (!YTPSocks5Handshake(fd, domain, dport, cfg.username, cfg.password)) {
-        if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
-        errno = ECONNREFUSED;
-        return ytp_fail_open(fd, addr, len, flags);
-    }
-
-    struct timeval none = { 0, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none));
-    if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
-
-    return 0;
-}
-
-static int ytp_connect(int fd, const struct sockaddr *addr, socklen_t len) {
-    // 钩子已装上但原函数指针还没回填的极短窗口：等一下，绝不解引用空指针
-    if (!orig_connect) {
-        for (int i = 0; i < 200 && !orig_connect; i++) usleep(500);
-        if (!orig_connect) { errno = EAGAIN; return -1; }
-    }
-    if (t_in_ytp) return orig_connect(fd, addr, len);
-    t_in_ytp = 1;
-    int r = ytp_connect_impl(fd, addr, len);
-    t_in_ytp = 0;
-    return r;
-}
-
 static ssize_t ytp_sendto_impl(int fd, const void *buf, size_t len, int flags,
                                const struct sockaddr *to, socklen_t tolen) {
-    YTProxyConfig *cfg = [YTProxyConfig shared];
-    if (cfg.enabled && cfg.blockQUIC && to && to->sa_family == AF_INET) {
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    if (cfg.scope > YTP_SCOPE_OFF && cfg.enabled && cfg.blockQUIC &&
+        to && to->sa_family == AF_INET) {
         if (ntohs(((const struct sockaddr_in *)to)->sin_port) == 443) {
             errno = ECONNREFUSED;
             return -1;
@@ -327,8 +348,9 @@ static ssize_t ytp_sendto(int fd, const void *buf, size_t len, int flags,
 }
 
 static ssize_t ytp_sendmsg_impl(int fd, const struct msghdr *msg, int flags) {
-    YTProxyConfig *cfg = [YTProxyConfig shared];
-    if (cfg.enabled && cfg.blockQUIC && msg && msg->msg_name) {
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    if (cfg.scope > YTP_SCOPE_OFF && cfg.enabled && cfg.blockQUIC && msg && msg->msg_name) {
         const struct sockaddr *to = (const struct sockaddr *)msg->msg_name;
         if (to->sa_family == AF_INET &&
             ntohs(((const struct sockaddr_in *)to)->sin_port) == 443) {
@@ -351,104 +373,200 @@ static ssize_t ytp_sendmsg(int fd, const struct msghdr *msg, int flags) {
     return r;
 }
 
-#pragma mark - 兜底：Mach-O 槽位重绑定（兼容 chained fixups）
+#pragma mark - 兜底：Mach-O 槽位重绑定
 
-// 原理：dyld 把 App 的导入符号解析完以后，会把真实函数地址写进
-// __DATA_CONST,__got / __AUTH_CONST,__auth_got（老二进制是 __DATA,__la_symbol_ptr）。
-// 所以只要扫这些槽位、把「值等于真实 connect 地址」的槽改成我们的函数就行。
+// 原理：dyld 解析完导入符号后，__DATA_CONST,__got / __AUTH_CONST,__auth_got
+// 里存的就是真实函数地址。把「值等于真实 connect」的槽位置换成我们的函数即可。
 //
-// 相比 fishhook 的好处：
-//   • 不解析 LC_DYSYMTAB 的间接符号表，iOS 15+ 的 chained fixups 不会踩越界；
-//   • 30 行、无状态，出问题最多是「没重绑定成功」，不会是内存踩坏。
+// 与 fishhook 的区别：
+//   • 不解析 LC_DYSYMTAB 的间接符号表，iOS 15+ 的 chained fixups 不会越界；
+//   • 所有读取都走 mach_vm_read_overwrite（内核拷副本），地址算错只会返回失败；
+//   • 写入前先按 4KB 页粒度 vm_protect，失败就跳过，绝不对只读页硬写。
 
 typedef struct {
     const char *name;
-    void       *target;       // 系统真实函数地址（dlsym 得到）
-    void       *replacement;  // 我们的实现
+    void       *target;
+    void       *replacement;
 } ytp_rebind_spec;
 
 static ytp_rebind_spec gSpecs[4];
-static int  gSpecCount  = 0;
-static int  gPatched    = 0;
-static int  gScanned    = 0;
-static int  gSkippedAuth = 0;
+static int  gSpecCount     = 0;
+static int  gPatched       = 0;
+static int  gScannedImages = 0;
+static int  gAuthSections  = 0;
+static int  gAuthBlocked   = 0;
+static uint32_t gNextImage = 0;
+static BOOL gViaGot        = NO;
+static pthread_mutex_t gScanLock = PTHREAD_MUTEX_INITIALIZER;
 
-static void *ytp_strip_pointer(void *p) {
-#if __has_include(<ptrauth.h>) && defined(__arm64e__)
+static BOOL ytp_read_mem(uintptr_t addr, void *dst, size_t len) {
+    if (!addr || !dst || len == 0) return NO;
+    mach_vm_size_t out = 0;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(),
+                                              (mach_vm_address_t)addr,
+                                              (mach_vm_size_t)len,
+                                              (mach_vm_address_t)dst,
+                                              &out);
+    return (kr == KERN_SUCCESS && out == (mach_vm_size_t)len);
+}
+
+static void *ytp_strip(void *p) {
     if (!p) return NULL;
+#if defined(__arm64e__) && __has_include(<ptrauth.h>)
     return ptrauth_strip(p, ptrauth_key_asia);
 #else
-    return p;
+    // arm64 版 dylib 注入到 arm64e 进程时，槽位里是带 PAC 的指针。
+    // 用户态地址在 47 位内，清高位 + 符号扩展 bit46 就能还原成原地址。
+    uint64_t v = (uint64_t)(uintptr_t)p;
+    v &= 0x00007FFFFFFFFFFFULL;
+    if (v & 0x0000400000000000ULL) v |= 0xFFFF800000000000ULL;
+    return (void *)(uintptr_t)v;
 #endif
 }
 
-static BOOL ytp_write_slot(void **slot, void *value) {
-    size_t pageSize = (size_t)getpagesize();
-    vm_address_t page = (vm_address_t)((uintptr_t)slot & ~(uintptr_t)(pageSize - 1));
+static void *ytp_sign_for_slot(void *p) {
+#if defined(__arm64e__) && __has_include(<ptrauth.h>)
+    return ptrauth_sign_unauthenticated(p, ptrauth_key_asia, 0);
+#else
+    (void)p;
+    return NULL;  // arm64 版无法为认证槽位签名，只能跳过
+#endif
+}
 
-    kern_return_t kr = vm_protect(mach_task_self(), page, (vm_size_t)pageSize, false,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+static BOOL ytp_write_slot(uintptr_t addr, void *value) {
+    size_t pageSize = (size_t)getpagesize();
+    if (pageSize == 0) pageSize = 4096;
+    uintptr_t page = addr & ~(uintptr_t)(pageSize - 1);
+
+    kern_return_t kr = mach_vm_protect(mach_task_self(),
+                                       (mach_vm_address_t)page,
+                                       (mach_vm_size_t)pageSize,
+                                       FALSE,
+                                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
-        // __DATA_CONST 在部分系统上拒绝 VM_PROT_COPY，退一步直接改权限
-        kr = vm_protect(mach_task_self(), page, (vm_size_t)pageSize, false,
-                        VM_PROT_READ | VM_PROT_WRITE);
+        kr = mach_vm_protect(mach_task_self(),
+                             (mach_vm_address_t)page,
+                             (mach_vm_size_t)pageSize,
+                             FALSE,
+                             VM_PROT_READ | VM_PROT_WRITE);
     }
     if (kr != KERN_SUCCESS) return NO;
 
-    *slot = value;
+    *(void **)addr = value;
     return YES;
 }
 
-static void ytp_scan_image(const struct mach_header *header, intptr_t slide) {
-    if (!header || header->magic != MH_MAGIC_64) return;
+static void ytp_scan_section(const struct section_64 *sect, intptr_t slide) {
+    uint32_t type = sect->flags & SECTION_TYPE;
+    if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS) return;
+    if (sect->size < sizeof(void *) || sect->size > (8u << 20)) return;
 
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
-    const uint8_t *cursor = (const uint8_t *)mh + sizeof(*mh);
-    gScanned++;
+    BOOL auth = (strncmp(sect->sectname, "__auth_got", sizeof(sect->sectname)) == 0) ||
+                ((sect->flags & S_ATTR_AUTHENTICATED) != 0);
+    if (auth) gAuthSections++;
 
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
+    size_t bytes  = (size_t)sect->size;
+    size_t count  = bytes / sizeof(void *);
+    uintptr_t base = (uintptr_t)slide + (uintptr_t)sect->addr;
+    if (!base) return;
+
+    uintptr_t *buf = malloc(bytes);
+    if (!buf) return;
+    if (!ytp_read_mem(base, buf, bytes)) {
+        free(buf);
+        return;
+    }
+
+    for (size_t k = 0; k < count; k++) {
+        uintptr_t raw = buf[k];
+        if (!raw) continue;
+
+        void *cur = ytp_strip((void *)raw);
+        for (int s = 0; s < gSpecCount; s++) {
+            if (cur != gSpecs[s].target) continue;
+
+            void *value = gSpecs[s].replacement;
+            if (auth) {
+                value = ytp_sign_for_slot(value);
+                if (!value) { gAuthBlocked++; break; }
+            }
+            if (ytp_write_slot(base + k * sizeof(void *), value)) gPatched++;
+            break;
+        }
+    }
+
+    free(buf);
+}
+
+static void ytp_scan_image_at(uint32_t index) {
+    const struct mach_header *header = _dyld_get_image_header(index);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(index);
+    if (!header) return;
+
+    uint32_t magic = 0;
+    if (!ytp_read_mem((uintptr_t)header, &magic, sizeof(magic))) return;
+    if (magic != MH_MAGIC_64) return;
+
+    struct mach_header_64 mh;
+    if (!ytp_read_mem((uintptr_t)header, &mh, sizeof(mh))) return;
+    if (mh.ncmds == 0 || mh.sizeofcmds == 0 || mh.sizeofcmds > (32u << 20)) return;
+
+    uint8_t *cmds = malloc(mh.sizeofcmds);
+    if (!cmds) return;
+    if (!ytp_read_mem((uintptr_t)header + sizeof(mh), cmds, mh.sizeofcmds)) {
+        free(cmds);
+        return;
+    }
+
+    gScannedImages++;
+
+    uint8_t *cursor = cmds;
+    size_t remain = mh.sizeofcmds;
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        if (remain < sizeof(struct load_command)) break;
         const struct load_command *lc = (const struct load_command *)cursor;
-        if (lc->cmdsize < sizeof(struct load_command)) break;
+        if (lc->cmdsize < sizeof(struct load_command) || lc->cmdsize > remain) break;
 
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            const struct section_64 *sect = (const struct section_64 *)(seg + 1);
-
-            for (uint32_t j = 0; j < seg->nsects; j++) {
-                uint32_t type = sect[j].flags & SECTION_TYPE;
-                if (type != S_NON_LAZY_SYMBOL_POINTERS &&
-                    type != S_LAZY_SYMBOL_POINTERS) continue;
-
-                uintptr_t base = (uintptr_t)slide + sect[j].addr;
-                size_t count = (size_t)(sect[j].size / sizeof(void *));
-
-                for (size_t k = 0; k < count; k++) {
-                    void **slot = (void **)(base + k * sizeof(void *));
-                    void *raw  = *slot;
-                    if (!raw) continue;
-
-                    void *cur = ytp_strip_pointer(raw);
-                    for (int s = 0; s < gSpecCount; s++) {
-                        if (cur != gSpecs[s].target) continue;
-                        if (raw != cur) {          // arm64e 的认证指针，写裸指针会崩，跳过
-                            gSkippedAuth++;
-                            break;
-                        }
-                        if (ytp_write_slot(slot, gSpecs[s].replacement)) gPatched++;
-                        break;
-                    }
+            size_t need = sizeof(*seg) + (size_t)seg->nsects * sizeof(struct section_64);
+            if (need <= lc->cmdsize && seg->nsects <= 4096) {
+                const struct section_64 *sect = (const struct section_64 *)(seg + 1);
+                for (uint32_t j = 0; j < seg->nsects; j++) {
+                    ytp_scan_section(&sect[j], slide);
                 }
             }
         }
+
         cursor += lc->cmdsize;
+        remain -= lc->cmdsize;
     }
+
+    free(cmds);
 }
 
-static void ytp_image_added(const struct mach_header *header, intptr_t slide) {
-    ytp_scan_image(header, slide);
+// 只在 App 自己的 bundle 里找（MAIN 模式）
+static const char *ytp_bundle_path(void) {
+    static char path[PATH_MAX] = {0};
+    if (!path[0]) {
+        NSString *bp = [NSBundle mainBundle].bundlePath;
+        if (bp.length) snprintf(path, sizeof(path), "%s", bp.UTF8String);
+    }
+    return path;
 }
 
-static BOOL ytp_install_via_got(void) {
+static BOOL ytp_image_in_scope(uint32_t index, int scope) {
+    if (scope <= YTP_SCOPE_OFF) return NO;
+    if (scope >= YTP_SCOPE_ALL) return YES;
+    if (index == 0) return YES;
+
+    const char *path = _dyld_get_image_name(index);
+    const char *bundle = ytp_bundle_path();
+    if (!path || !bundle[0]) return NO;
+    return strncmp(path, bundle, strlen(bundle)) == 0;
+}
+
+static void ytp_prepare_specs(void) {
     struct {
         const char *name;
         void *replacement;
@@ -471,59 +589,145 @@ static BOOL ytp_install_via_got(void) {
         gSpecs[gSpecCount].replacement = table[i].replacement;
         gSpecCount++;
 
-        if (!strcmp(table[i].name, "connect"))     orig_connect     = (int (*)(int, const struct sockaddr *, socklen_t))target;
-        if (!strcmp(table[i].name, "getaddrinfo")) orig_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))target;
-        if (!strcmp(table[i].name, "sendto"))      orig_sendto      = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))target;
-        if (!strcmp(table[i].name, "sendmsg"))     orig_sendmsg     = (ssize_t (*)(int, const struct msghdr *, int))target;
+        if (!strcmp(table[i].name, "connect"))
+            orig_connect = (int (*)(int, const struct sockaddr *, socklen_t))target;
+        if (!strcmp(table[i].name, "getaddrinfo"))
+            orig_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))target;
+        if (!strcmp(table[i].name, "sendto"))
+            orig_sendto = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))target;
+        if (!strcmp(table[i].name, "sendmsg"))
+            orig_sendmsg = (ssize_t (*)(int, const struct msghdr *, int))target;
     }
+}
 
-    YTPLogLine("got: 开始扫描已加载镜像（%u 个）", _dyld_image_count());
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        ytp_scan_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+// 扫描「还没扫过」的镜像。返回本轮新替换的数量。
+static int ytp_scan_new_images(void) {
+    int before = gPatched;
+
+    pthread_mutex_lock(&gScanLock);
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    int scope = cfg.scope;
+
+    uint32_t total = _dyld_image_count();
+    if (gNextImage > total) gNextImage = 0;
+    for (uint32_t i = gNextImage; i < total; i++) {
+        if (!ytp_image_in_scope(i, scope)) continue;
+        ytp_scan_image_at(i);
     }
+    gNextImage = total;
+    pthread_mutex_unlock(&gScanLock);
 
-    YTPLogLine("got: 扫描 %d 个镜像，替换 %d 个槽位，跳过认证指针 %d 个",
-               gScanned, gPatched, gSkippedAuth);
+    return gPatched - before;
+}
 
-    // 之后再加载的框架（Cronet / CFNetwork 等）也补上
-    _dyld_register_func_for_add_image(ytp_image_added);
+static void ytp_reset_scan_cursor(void) {
+    pthread_mutex_lock(&gScanLock);
+    gNextImage = 0;
+    gScannedImages = 0;
+    pthread_mutex_unlock(&gScanLock);
+}
 
-    return (gPatched > 0);
+// 用户改完「Hook 范围」后手动触发：把游标归零，按新范围把全部镜像重扫一遍。
+// 之前按「仅主程序」跳过的系统框架，这一轮才会被检查。
+void YTPHookRescan(void) {
+    if (!gSpecCount) ytp_prepare_specs();
+    if (!gSpecCount) return;
+
+    // inline hook 是全局的，已经生效就不用再扫
+    if (pMSHookFunction && orig_connect && !gViaGot) return;
+
+    gViaGot = YES;
+    ytp_reset_scan_cursor();
+    int added = ytp_scan_new_images();
+    YTPLogLine("got: 手动重扫，新替换 %d 处（累计 %d）", added, gPatched);
+
+    if (gPatched > 0) {
+        g_engineName   = @"槽位重绑定";
+        g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
+    } else {
+        g_engineName   = @"未挂载";
+        g_engineDetail = @"这些镜像里没有可改写的导入槽位";
+    }
 }
 
 #pragma mark - 安装
 
 static void ytp_install_hooks(void) {
-    if (ytp_resolve_hook_engine() && pMSHookFunction) {
-        YTPLogLine("hook: 使用 inline hook（ElleKit / Substrate）");
-        pMSHookFunction((void *)connect,     (void *)ytp_connect,     (void **)&orig_connect);
-        pMSHookFunction((void *)getaddrinfo, (void *)ytp_getaddrinfo, (void **)&orig_getaddrinfo);
-        pMSHookFunction((void *)sendto,      (void *)ytp_sendto,      (void **)&orig_sendto);
-        pMSHookFunction((void *)sendmsg,     (void *)ytp_sendmsg,     (void **)&orig_sendmsg);
-        g_engineName   = @"ElleKit / Substrate";
-        g_engineDetail = @"inline hook";
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+
+    if (!cfg.ready) {
+        YTPLogLine("hook: 配置快照还没就绪，跳过安装");
+        g_engineName = @"未挂载";
+        g_engineDetail = @"配置未就绪";
         return;
     }
 
+    YTPLogLine("hook: 开始安装（范围=%s enabled=%d %s %s:%u）",
+               ytp_scope_name(cfg.scope).UTF8String, cfg.enabled,
+               cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
+               cfg.host, (unsigned int)cfg.port);
+
+    if (cfg.scope <= YTP_SCOPE_OFF) {
+        g_engineName   = @"未挂载";
+        g_engineDetail = @"已手动关闭 hook";
+        YTPLogLine("hook: 范围=关闭，本进程不拦截任何网络");
+        return;
+    }
+
+    if (ytp_resolve_hook_engine() && pMSHookFunction) {
+        YTPLogLine("hook: 使用 inline hook（ElleKit / Substrate）");
+        @try {
+            pMSHookFunction((void *)connect,     (void *)ytp_connect,     (void **)&orig_connect);
+            pMSHookFunction((void *)getaddrinfo, (void *)ytp_getaddrinfo, (void **)&orig_getaddrinfo);
+            pMSHookFunction((void *)sendto,      (void *)ytp_sendto,      (void **)&orig_sendto);
+            pMSHookFunction((void *)sendmsg,     (void *)ytp_sendmsg,     (void **)&orig_sendmsg);
+        } @catch (NSException *e) {
+            YTPLogLine("hook: inline hook 异常 %s", e.reason.UTF8String ?: "?");
+        }
+        if (orig_connect) {
+            g_engineName   = @"ElleKit / Substrate";
+            g_engineDetail = @"inline hook";
+            return;
+        }
+        YTPLogLine("hook: inline hook 没成功，退回槽位重绑定");
+    }
+
     YTPLogLine("hook: 没有 inline hook 引擎，改用槽位重绑定");
-    if (ytp_install_via_got()) {
+    gViaGot = YES;
+    ytp_prepare_specs();
+
+    uint32_t total = _dyld_image_count();
+    YTPLogLine("got: 开始扫描（共 %u 个镜像）", total);
+    ytp_scan_new_images();
+
+    YTPLogLine("got: 扫描 %d 个镜像，替换 %d 处，认证段 %d 个，认证槽位跳过 %d 个",
+               gScannedImages, gPatched, gAuthSections, gAuthBlocked);
+
+    if (gPatched > 0) {
         g_engineName   = @"槽位重绑定";
         g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
         return;
     }
 
     g_engineName   = @"未挂载";
-    g_engineDetail = @"当前环境不允许改写导入表，代理不会生效";
-    YTPLogLine("hook: 槽位重绑定也没命中，本进程不拦截任何网络");
+    if (gAuthBlocked > 0) {
+        g_engineDetail = @"App 是 arm64e，请换 arm64e 版 dylib";
+        YTPLogLine("got: 命中的都是 arm64e 认证槽位，arm64 版没法签名 —— 请改用 arm64e 版 dylib");
+    } else {
+        g_engineDetail = @"这些镜像里没有可改写的导入槽位";
+        YTPLogLine("got: 一处都没换上。可以把「Hook 范围」改成「仅主程序」再试，或看上面每个镜像的扫描结果");
+    }
 }
 
 #pragma mark - 初始化
 
 __attribute__((constructor)) static void ytp_init(void) {
     YTPLogOpen();
-    YTPLogLine("==== YTProxy 启动 ====");
-    YTPLogLine("ctor: pid=%d mainThread=%d safeMode=%d",
-               (int)getpid(), (int)[NSThread isMainThread], YTP_SAFE_MODE);
+    YTPLogLine("==== IOSAppProxy %s 启动 ====", YTP_VERSION);
+    YTPLogLine("ctor: pid=%d safeMode=%d mainThread=%d",
+               (int)getpid(), YTP_SAFE_MODE, (int)[NSThread isMainThread]);
 
     @autoreleasepool {
 #if YTP_SAFE_MODE
@@ -531,29 +735,31 @@ __attribute__((constructor)) static void ytp_init(void) {
         g_engineDetail = @"未做任何 hook";
         YTPLogLine("ctor: SAFE_MODE，跳过全部 hook");
 #else
-        @try {
-            ytp_install_hooks();
-        } @catch (NSException *e) {
-            YTPLogLine("ctor: hook 抛异常 %s", e.reason.UTF8String ?: "?");
-        }
-#endif
-
-        YTPLogLine("ctor: 引擎=%s", YTPHookSummary().UTF8String ?: "?");
-
-        // 注意：构造函数里**不读配置**。NSUserDefaults 背后是 cfprefsd 的 XPC，
-        // 在 dyld 初始化阶段做这件事纯属给自己找麻烦；配置等 App 起来再读。
-        // 窗口 / 手势同理，绝不在 dyld 初始化阶段碰 UIKit。
+        // 构造函数里不碰 UIKit、不读 NSUserDefaults、不装 hook。
+        // 装 hook 延后到主队列，App 起来之后再动，出问题也不会卡在 dyld 初始化阶段。
         dispatch_async(dispatch_get_main_queue(), ^{
-            YTPLogLine("ui: 主队列回调，准备挂手势");
+            YTPLogLine("ui: 主队列回调，准备初始化");
 
             @try {
-                YTProxyConfig *cfg = [YTProxyConfig shared];
-                YTPLogLine("ui: 配置 host=%s port=%u enabled=%d blockQUIC=%d",
-                           cfg.host.UTF8String ?: "", (unsigned int)cfg.port,
-                           cfg.enabled, cfg.blockQUIC);
+                YTPHookConfigPublish();
             } @catch (NSException *e) {
-                YTPLogLine("ui: 读配置异常 %s", e.reason.UTF8String ?: "?");
+                YTPLogLine("ui: 发布配置异常 %s", e.reason.UTF8String ?: "?");
             }
+
+            ytp_hook_config cfg;
+            YTPHookConfigSnapshot(&cfg);
+            YTPLogLine("ui: 配置 enabled=%d scope=%s type=%s host=%s port=%u",
+                       cfg.enabled, ytp_scope_name(cfg.scope).UTF8String,
+                       cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
+                       cfg.host, (unsigned int)cfg.port);
+
+            @try {
+                ytp_install_hooks();
+            } @catch (NSException *e) {
+                YTPLogLine("ui: 装 hook 异常 %s", e.reason.UTF8String ?: "?");
+            }
+
+            YTPLogLine("ui: 引擎=%s", YTPHookSummary().UTF8String ?: "?");
 
             @try {
                 [[YTPGestureController shared] start];
@@ -561,8 +767,26 @@ __attribute__((constructor)) static void ytp_init(void) {
             } @catch (NSException *e) {
                 YTPLogLine("ui: 挂手势异常 %s", e.reason.UTF8String ?: "?");
             }
-        });
-    }
 
-    YTPLogLine("ctor: 初始化结束");
+            // 后续新加载的框架（Cronet / WebKit 等）补扫几次。
+            // 不用 _dyld_register_func_for_add_image：那玩意在 dyld 持有锁的时候
+            // 回调进来，在回调里做 vm_protect 很不安全。
+            if (gViaGot) {
+                static const int kDelays[] = { 2, 5, 10, 20 };
+                for (size_t i = 0; i < sizeof(kDelays) / sizeof(kDelays[0]); i++) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kDelays[i] * NSEC_PER_SEC),
+                                   dispatch_get_main_queue(), ^{
+                        int added = ytp_scan_new_images();
+                        if (added > 0) {
+                            YTPLogLine("got: 补扫 +%d 处（累计 %d）", added, gPatched);
+                            g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
+                        }
+                    });
+                }
+            }
+        });
+#endif
+
+        YTPLogLine("ctor: 初始化结束");
+    }
 }

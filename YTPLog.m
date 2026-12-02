@@ -4,44 +4,166 @@
 
 #import "YTPLog.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
-static FILE *gLogFile = NULL;
-static char  gLogPath[PATH_MAX] = {0};
+#define YTP_LOG_NAME "IOSAppProxy.log"
+#define YTP_BUF_SIZE (64 * 1024)
+
+static FILE           *gLogFile = NULL;
+static char            gLogPath[PATH_MAX] = {0};
+static char            gAttempts[2048] = {0};
+static char            gBuf[YTP_BUF_SIZE] = {0};
+static size_t          gBufLen = 0;
 static pthread_mutex_t gLogLock = PTHREAD_MUTEX_INITIALIZER;
+
+#pragma mark - 内存缓冲
+
+// 调用前必须已持有锁
+static void ytp_buf_append_locked(const char *line, size_t len) {
+    if (!line || len == 0) return;
+    if (len >= YTP_BUF_SIZE) {
+        line += (len - YTP_BUF_SIZE);
+        len   = YTP_BUF_SIZE;
+    }
+    if (gBufLen + len > YTP_BUF_SIZE) {
+        size_t drop = gBufLen + len - YTP_BUF_SIZE;
+        memmove(gBuf, gBuf + drop, gBufLen - drop);
+        gBufLen -= drop;
+    }
+    memcpy(gBuf + gBufLen, line, len);
+    gBufLen += len;
+}
+
+#pragma mark - 目录与路径
+
+static void ytp_mkdir_p(const char *path) {
+    if (!path || !path[0]) return;
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        mkdir(tmp, 0755);
+        *p = '/';
+    }
+    mkdir(tmp, 0755);
+}
+
+// 调用前必须已持有锁
+static void ytp_note_attempt(const char *path, int err) {
+    size_t used = strlen(gAttempts);
+    if (used + 1 >= sizeof(gAttempts)) return;
+    snprintf(gAttempts + used, sizeof(gAttempts) - used, "%s%s(%s)",
+             used ? "\n" : "", path, strerror(err));
+}
+
+static FILE *ytp_try_path(const char *dir, const char *sub, char *outPath, size_t cap) {
+    if (!dir || !dir[0]) return NULL;
+
+    char dp[PATH_MAX] = {0};
+    if (sub && sub[0]) {
+        snprintf(dp, sizeof(dp), "%s/%s", dir, sub);
+    } else {
+        snprintf(dp, sizeof(dp), "%s", dir);
+    }
+    ytp_mkdir_p(dp);
+
+    char fp[PATH_MAX] = {0};
+    snprintf(fp, sizeof(fp), "%s/%s", dp, YTP_LOG_NAME);
+
+    errno = 0;
+    FILE *f = fopen(fp, "a");
+    if (f) {
+        // 追加模式：这样 App 闪退后再启动一次，上一次的日志还在。
+        // 超过 512KB 才重建，避免无限长。
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        if (sz > (512 * 1024)) {
+            fclose(f);
+            f = fopen(fp, "w");
+        }
+        if (f) {
+            snprintf(outPath, cap, "%s", fp);
+            return f;
+        }
+        ytp_note_attempt(fp, errno ? errno : EIO);
+        return NULL;
+    }
+    ytp_note_attempt(fp, errno ? errno : EACCES);
+    return NULL;
+}
 
 void YTPLogOpen(void) {
     pthread_mutex_lock(&gLogLock);
+
     if (!gLogFile) {
-        char path[PATH_MAX] = {0};
+        char homeA[PATH_MAX] = {0};
+        char homeB[PATH_MAX] = {0};
+        char tmpDir[PATH_MAX] = {0};
+        char chosen[PATH_MAX] = {0};
 
-        const char *home = getenv("HOME");
-        if (home && home[0]) {
-            snprintf(path, sizeof(path), "%s/Library/Caches/ytproxy.log", home);
+        @autoreleasepool {
+            NSString *nsHome = NSHomeDirectory();
+            if (nsHome.length) snprintf(homeA, sizeof(homeA), "%s", nsHome.UTF8String);
+
+            NSString *nsTmp = NSTemporaryDirectory();
+            if (nsTmp.length) snprintf(tmpDir, sizeof(tmpDir), "%s", nsTmp.UTF8String);
+        }
+
+        const char *envHome = getenv("HOME");
+        if (envHome && envHome[0]) snprintf(homeB, sizeof(homeB), "%s", envHome);
+
+        FILE *f = NULL;
+
+        if (!f && homeA[0]) f = ytp_try_path(homeA, "Library/Caches", chosen, sizeof(chosen));
+        if (!f && homeA[0]) f = ytp_try_path(homeA, "Documents",      chosen, sizeof(chosen));
+        if (!f && homeA[0]) f = ytp_try_path(homeA, "",               chosen, sizeof(chosen));
+
+        BOOL sameAsA = (homeB[0] && homeA[0] && strcmp(homeA, homeB) == 0);
+        if (!f && homeB[0] && !sameAsA) f = ytp_try_path(homeB, "Library/Caches", chosen, sizeof(chosen));
+        if (!f && homeB[0] && !sameAsA) f = ytp_try_path(homeB, "Documents",      chosen, sizeof(chosen));
+        if (!f && homeB[0] && !sameAsA) f = ytp_try_path(homeB, "",               chosen, sizeof(chosen));
+
+        if (!f && tmpDir[0]) f = ytp_try_path(tmpDir, "", chosen, sizeof(chosen));
+        if (!f) f = ytp_try_path("/var/mobile/Library/Caches", "", chosen, sizeof(chosen));
+        if (!f) f = ytp_try_path("/tmp", "", chosen, sizeof(chosen));
+
+        if (f) {
+            gLogFile = f;
+            snprintf(gLogPath, sizeof(gLogPath), "%s", chosen);
+
+            char head[PATH_MAX + 64];
+            snprintf(head, sizeof(head), "\n----- 新会话：写入 %s -----\n", gLogPath);
+            fputs(head, gLogFile);
+            ytp_buf_append_locked(head, strlen(head));
+
+            if (gAttempts[0]) {
+                char note[sizeof(gAttempts) + 32];
+                snprintf(note, sizeof(note), "log: 之前失败的路径\n%s\n", gAttempts);
+                fputs(note, gLogFile);
+                ytp_buf_append_locked(note, strlen(note));
+            }
+            fflush(gLogFile);
         } else {
-            snprintf(path, sizeof(path), "/tmp/ytproxy.log");
-        }
-
-        FILE *fp = fopen(path, "w");
-        if (!fp) {
-            snprintf(path, sizeof(path), "/tmp/ytproxy.log");
-            fp = fopen(path, "w");
-        }
-        if (fp) {
-            gLogFile = fp;
-            strncpy(gLogPath, path, sizeof(gLogPath) - 1);
+            const char *msg = "log: 一个路径都写不进去，只保留内存缓冲\n";
+            ytp_buf_append_locked(msg, strlen(msg));
         }
     }
+
     pthread_mutex_unlock(&gLogLock);
 }
+
+#pragma mark - 写日志
 
 void YTPLogLine(const char *format, ...) {
     char body[900] = {0};
@@ -56,36 +178,80 @@ void YTPLogLine(const char *format, ...) {
     struct tm tmBuf;
     localtime_r(&tv.tv_sec, &tmBuf);
     char stamp[32] = {0};
-    strftime(stamp, sizeof(stamp), "%H:%M:%S", &tmBuf);
+    strftime(stamp, sizeof(stamp), "%m-%d %H:%M:%S", &tmBuf);
+
+    char line[1024] = {0};
+    int n = snprintf(line, sizeof(line), "[%s.%03d] %s\n", stamp, (int)(tv.tv_usec / 1000), body);
+    if (n < 0) return;
+    size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
 
     if (!gLogFile) YTPLogOpen();
 
     pthread_mutex_lock(&gLogLock);
     if (gLogFile) {
-        fprintf(gLogFile, "[%s.%03d] %s\n", stamp, (int)(tv.tv_usec / 1000), body);
+        fwrite(line, 1, len, gLogFile);
         fflush(gLogFile);
     }
+    ytp_buf_append_locked(line, len);
     pthread_mutex_unlock(&gLogLock);
 
     // Console.app 也能看到；中文用 %@ 才不会乱码
-    NSLog(@"[YTProxy] %@", [NSString stringWithUTF8String:body] ?: @"");
+    NSLog(@"[IOSAppProxy] %@", [NSString stringWithUTF8String:body] ?: @"");
 }
 
+#pragma mark - 读取
+
 NSString *YTPLogFilePath(void) {
-    if (gLogPath[0] == '\0') return nil;
-    return [NSString stringWithUTF8String:gLogPath];
+    pthread_mutex_lock(&gLogLock);
+    char path[PATH_MAX] = {0};
+    if (gLogPath[0]) snprintf(path, sizeof(path), "%s", gLogPath);
+    pthread_mutex_unlock(&gLogLock);
+
+    if (!path[0]) return nil;
+    return [NSString stringWithUTF8String:path];
+}
+
+NSString *YTPLogPathAttempts(void) {
+    pthread_mutex_lock(&gLogLock);
+    char copy[sizeof(gAttempts)] = {0};
+    snprintf(copy, sizeof(copy), "%s", gAttempts);
+    pthread_mutex_unlock(&gLogLock);
+
+    if (!copy[0]) return @"（没有失败的路径）";
+    return [NSString stringWithUTF8String:copy] ?: @"";
+}
+
+NSString *YTPLogBufferText(void) {
+    pthread_mutex_lock(&gLogLock);
+    size_t len = gBufLen;
+    char *copy = malloc(len + 1);
+    if (copy && len > 0) memcpy(copy, gBuf, len);
+    if (copy) copy[len] = '\0';
+    pthread_mutex_unlock(&gLogLock);
+
+    if (!copy) return @"";
+    NSString *text = [NSString stringWithUTF8String:copy];
+    free(copy);
+    return text ?: @"";
 }
 
 NSString *YTPLogTail(NSUInteger maxBytes) {
     NSString *path = YTPLogFilePath();
-    if (!path) return @"（日志尚未建立）";
-
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (data.length == 0) return @"（日志为空）";
-
-    if (maxBytes > 0 && data.length > maxBytes) {
-        data = [data subdataWithRange:NSMakeRange(data.length - maxBytes, maxBytes)];
+    if (path) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (data.length > 0) {
+            if (maxBytes > 0 && data.length > maxBytes) {
+                data = [data subdataWithRange:NSMakeRange(data.length - maxBytes, maxBytes)];
+            }
+            NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (text) return text;
+            return @"（日志编码异常）";
+        }
     }
-    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    return text ?: @"（日志编码异常）";
+
+    NSString *buffered = YTPLogBufferText();
+    if (buffered.length > 0) {
+        return [NSString stringWithFormat:@"（日志文件不可写，下面是内存缓冲）\n%@", buffered];
+    }
+    return @"（日志尚未建立）";
 }

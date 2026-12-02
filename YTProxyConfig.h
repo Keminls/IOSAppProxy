@@ -5,6 +5,8 @@
 
 #import <Foundation/Foundation.h>
 
+#import "YTPHookConfig.h"
+
 NS_ASSUME_NONNULL_BEGIN
 
 /// 配置存放的 suite 名。注意：它不是 App Group，
@@ -22,6 +24,14 @@ FOUNDATION_EXPORT const uint16_t YTPDefaultPort;
 @property (nonatomic, copy)   NSString *password;
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) BOOL blockQUIC;
+
+/// 代理协议：YTPProxyTypeSOCKS5 / YTPProxyTypeHTTP
+@property (nonatomic, assign) NSInteger proxyType;
+
+/// hook 范围：YTP_SCOPE_OFF / YTP_SCOPE_MAIN / YTP_SCOPE_ALL。
+/// 出问题时的自检手段：改成 OFF（或 MAIN）就能关掉/收窄 hook，
+/// 不需要换 dylib 重新注入。
+@property (nonatomic, assign) NSInteger hookScope;
 
 + (instancetype)shared;
 

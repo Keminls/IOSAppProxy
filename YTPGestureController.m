@@ -8,6 +8,7 @@
 
 #import "YTPRuntime.h"
 #import "YTPLog.h"
+#import "YTPHookConfig.h"
 #import "YTProxySettingsViewController.h"
 
 static BOOL gGestureAvailable = NO;
@@ -105,6 +106,9 @@ UIViewController *YTPTopViewController(void) {
 }
 
 - (void)windowOrAppStateChanged {
+    // 回到前台时重新发布一份配置快照：
+    // 用户可能在别的进程里改过 plist，或者刚在设置界面保存过。
+    YTPHookConfigPublish();
     [self attachToKeyWindowIfNeeded];
 }
 
