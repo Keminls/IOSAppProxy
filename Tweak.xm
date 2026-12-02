@@ -33,6 +33,7 @@
 #import "YTProxyConfig.h"
 #import "YTPGestureController.h"
 #import "YTPHookConfig.h"
+#import "YTPLocalProxy.h"
 #import "YTPLog.h"
 #import "YTPRuntime.h"
 #import "YTPTunnel.h"
@@ -56,7 +57,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.5.5"
+#define YTP_VERSION "1.6.0"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -347,6 +348,28 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
             return -1;
         }
         YTP_CONN_NOTE("conn: %s udp 直连", txt);
+        return orig_connect(fd, addr, len);
+    }
+
+    // ---- 本机代理接管 ----
+    // VPN / 公司代理 / Shadowrocket 这类工具是用 NEProxySettings 给所有 App
+    // 下一个系统 HTTP 代理（127.0.0.1:1082 这种）。此时 App 压根不连目标 IP，
+    // 而是把 "CONNECT www.youtube.com:443" 发给本机那个端口。
+    // 原来「回环一律直连」的规则会把这种连接全放过去 ——
+    // hook 装上了却一条外网连接都拦不到，就是这么来的。
+    if (addr->sa_family == AF_INET && YTPIsLoopbackAddr(addr) && dport >= 1024) {
+        BOOL selfProxy = NO;
+        if (cfg.host[0]) {
+            struct in_addr ph;
+            if (inet_pton(AF_INET, cfg.host, &ph) == 1 && ph.s_addr == ((const struct sockaddr_in *)addr)->sin_addr.s_addr) {
+                selfProxy = (cfg.port == dport);
+            }
+        }
+        if (!selfProxy && YTPLocalProxyTakeover(fd, addr, &cfg) == 0) {
+            YTP_CONN_NOTE("conn: %s 本机代理 → 接管转发到 %s:%u", txt, cfg.host, (unsigned int)cfg.port);
+            return 0;
+        }
+        YTP_CONN_NOTE("conn: %s 直连（本机端口，未接管）", txt);
         return orig_connect(fd, addr, len);
     }
 

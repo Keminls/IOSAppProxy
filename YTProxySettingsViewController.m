@@ -9,6 +9,7 @@
 #import "YTProxyConfig.h"
 #import "YTPGestureController.h"
 #import "YTPHookConfig.h"
+#import "YTPLocalProxy.h"
 #import "YTPLog.h"
 #import "YTPRuntime.h"
 #import "YTPTunnel.h"
@@ -597,9 +598,14 @@ static const uint16_t kYTPTestTargetPort   = 443;
         case YTPSectionSwitch: {
             NSString *summary = YTPHookSummary();
             BOOL dead = [summary containsString:@"安全模式"] || [summary containsString:@"未挂载"];
+            int lpTotal = YTPLocalProxyTotalCount();
+            NSString *lp = (lpTotal > 0)
+                ? [NSString stringWithFormat:@"\n本机代理接管：累计 %d 条，当前 %d 条",
+                   lpTotal, YTPLocalProxyActiveCount()]
+                : @"";
             return [NSString stringWithFormat:
-                    @"App：%@\nHook：%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
-                    YTPCurrentBundleID(), summary,
+                    @"App：%@\nHook：%@%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
+                    YTPCurrentBundleID(), summary, lp,
                     dead ? @"\n⚠️ 本进程没有装上 hook，代理不会生效（只能测连通性）" : @""];
         }
         case YTPSectionServer:

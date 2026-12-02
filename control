@@ -1,6 +1,6 @@
 Package: com.keminl.iosappproxy
 Name: IOSAppProxy
-Version: 1.5.5
+Version: 1.6.0
 Architecture: iphoneos-arm
 Description: 给任意注入的 App 单独挂 SOCKS5 / HTTP 代理，每个 App 配置独立；双指长按呼出设置界面，可开关代理、改服务器、调 Hook 范围、看运行日志、测试连通性
 Maintainer: keminl
