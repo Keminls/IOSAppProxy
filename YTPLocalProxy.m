@@ -494,11 +494,18 @@ static BOOL ytp_lp_parse_http(const char *head, size_t len,
 
 #pragma mark - 双向转发
 
-static void ytp_lp_relay(int a, int b, unsigned long long *a2b, unsigned long long *b2a) {
+static void ytp_lp_relay(int a, int b, const char *label,
+                         unsigned long long *a2b, unsigned long long *b2a) {
     char buf[YTP_LP_RELAY_BUF];
     int aAlive = 1, bAlive = 1;
     *a2b = 0;
     *b2a = 0;
+
+    // 「接管了、握手也成功了，但隧道里到底有没有数据」—— 这是判断
+    // 「代理生效了」和「隧道是个死管子」唯一靠得住的地方，所以双向首个
+    // 字节都打一条；12 秒还没有回包也单独告警，不用再等连接关闭。
+    BOOL loggedUp = NO, loggedDown = NO, warned = NO;
+    time_t begin = time(NULL);
 
     while (aAlive || bAlive) {
         struct pollfd pf[2];
@@ -508,15 +515,28 @@ static void ytp_lp_relay(int a, int b, unsigned long long *a2b, unsigned long lo
         if (bAlive) { pf[n].fd = b; pf[n].events = POLLIN; pf[n].revents = 0; ib = n; n++; }
         if (n == 0) break;
 
-        int pr = poll(pf, (nfds_t)n, 300000);
+        int pr = poll(pf, (nfds_t)n, 15000);
         if (pr < 0) { if (errno == EINTR) continue; break; }
-        if (pr == 0) break;                  // 5 分钟一点数据都没有，当作死连接
+        if (pr == 0) {
+            time_t now = time(NULL);
+            if (!warned && !loggedDown && now - begin >= 12) {
+                warned = YES;
+                ytp_lp_log("隧道 12 秒没有回包（%s）：App→代理 %llu 字节，代理→App %llu 字节",
+                           label, *a2b, *b2a);
+            }
+            if (now - begin >= 300) break;   // 5 分钟全程没数据，当作死连接
+            continue;
+        }
 
         if (ia >= 0 && (pf[ia].revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t r = read(a, buf, sizeof(buf));
             if (r > 0) {
                 if (ytp_lp_write_all(b, buf, (size_t)r) < 0) break;
                 *a2b += (unsigned long long)r;
+                if (!loggedUp) {
+                    loggedUp = YES;
+                    ytp_lp_log("隧道通了：App→代理 首个 %zd 字节（%s）", r, label);
+                }
             } else if (r == 0) {
                 aAlive = 0;
                 shutdown(b, SHUT_WR);
@@ -531,6 +551,10 @@ static void ytp_lp_relay(int a, int b, unsigned long long *a2b, unsigned long lo
             if (r > 0) {
                 if (ytp_lp_write_all(a, buf, (size_t)r) < 0) break;
                 *b2a += (unsigned long long)r;
+                if (!loggedDown) {
+                    loggedDown = YES;
+                    ytp_lp_log("隧道通了：代理→App 首个 %zd 字节（%s）", r, label);
+                }
             } else if (r == 0) {
                 bAlive = 0;
                 shutdown(a, SHUT_WR);
@@ -572,7 +596,7 @@ static void ytp_lp_passthrough(const ytp_lp_job *job, int peer,
     }
 
     unsigned long long a2b = 0, b2a = 0;
-    ytp_lp_relay(peer, direct, &a2b, &b2a);
+    ytp_lp_relay(peer, direct, "原样转发", &a2b, &b2a);
     ytp_lp_log("原样转发结束（%s），App→本机 %llu 字节，本机→App %llu 字节",
                reason ? reason : "?", a2b, b2a);
 }
@@ -708,8 +732,11 @@ static void *ytp_lp_main(void *arg) {
             ytp_lp_log("接管 SOCKS5 %s:%u → %s:%u", host, (unsigned)port,
                        job->cfg.host, (unsigned)job->cfg.port);
             unsigned long long a2b = 0, b2a = 0;
-            ytp_lp_relay(peer, up, &a2b, &b2a);
-            ytp_lp_log("SOCKS5 转发结束，App→代理 %llu，代理→App %llu", a2b, b2a);
+            char label[300];
+            snprintf(label, sizeof(label), "%s:%u", host, (unsigned)port);
+            ytp_lp_relay(peer, up, label, &a2b, &b2a);
+            ytp_lp_log("SOCKS5 转发结束（%s），App→代理 %llu，代理→App %llu",
+                       label, a2b, b2a);
         } else {
             ytp_lp_note(NO);
             ytp_lp_log("SOCKS5 接管失败，原样转发");
@@ -761,8 +788,11 @@ static void *ytp_lp_main(void *arg) {
 
             free(rewrite);
             unsigned long long a2b = 0, b2a = 0;
-            ytp_lp_relay(peer, up, &a2b, &b2a);
-            ytp_lp_log("转发结束，App→代理 %llu，代理→App %llu", a2b, b2a);
+            char label[300];
+            snprintf(label, sizeof(label), "%s:%u", host, (unsigned)port);
+            ytp_lp_relay(peer, up, label, &a2b, &b2a);
+            ytp_lp_log("转发结束（%s），App→代理 %llu，代理→App %llu",
+                       label, a2b, b2a);
             ytp_lp_finish();
             free(job);
             return NULL;

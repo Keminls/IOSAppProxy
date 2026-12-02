@@ -31,6 +31,7 @@
 #endif
 
 #import "YTProxyConfig.h"
+#import "YTPDNSRelay.h"
 #import "YTPGestureController.h"
 #import "YTPHookConfig.h"
 #import "YTPLocalProxy.h"
@@ -58,7 +59,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.6.2"
+#define YTP_VERSION "1.6.3"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -348,6 +349,24 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
             errno = ECONNREFUSED;
             return -1;
         }
+        // 公网 DNS 的 UDP 查询：改接到本机中继，再经代理用 TCP DNS 转发。
+        // Google 系 App 自带解析器，直接往 8.8.8.8 发 UDP，手机上代理一开
+        // 这条路基本是断的 —— 域名解析不出来，界面就是一片骨架屏。
+        {
+            struct sockaddr_storage relay;
+            socklen_t relayLen = 0;
+            if (YTPDNSRewrite(addr, &relay, &relayLen)) {
+                int rc = orig_connect(fd, (const struct sockaddr *)&relay, relayLen);
+                int e = errno;
+                if (rc == 0) {
+                    YTP_CONN_NOTE("conn: %s udp53 → 本机 DNS 中继（经代理解析）", txt);
+                    return 0;
+                }
+                YTP_CONN_NOTE("conn: %s udp53 中继建链失败（%s），原样直连", txt, strerror(e));
+                errno = e;
+            }
+        }
+
         int r = orig_connect(fd, addr, len);
         int e = errno;
         if (dport == 53) {
