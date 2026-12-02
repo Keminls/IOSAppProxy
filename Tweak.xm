@@ -56,7 +56,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.5.4"
+#define YTP_VERSION "1.5.5"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -490,10 +490,27 @@ static int ytp_getaddrinfo(const char *node, const char *service,
     return r;
 }
 
+static int gUdpLogLeft = 40;
+
 static ssize_t ytp_sendto_impl(int fd, const void *buf, size_t len, int flags,
                                const struct sockaddr *to, socklen_t tolen) {
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
+
+    // QUIC 走的是 sendto/connect(UDP)，不经过 TCP 的 connect。
+    // 记下 443/53 这两个端口，就能判断「视频流量到底有没有被 QUIC 绕开」。
+    if (to && to->sa_family == AF_INET && gUdpLogLeft > 0) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)to;
+        uint16_t p = ntohs(a->sin_port);
+        if (p == 443 || p == 53) {
+            gUdpLogLeft--;
+            char ip[64] = {0};
+            inet_ntop(AF_INET, &a->sin_addr, ip, sizeof(ip));
+            YTPLogLine("udp: %s:%u len=%zu%s", ip, p, len,
+                       (cfg.blockQUIC && p == 443) ? " → 阻断 QUIC" : "");
+        }
+    }
+
     if (cfg.scope > YTP_SCOPE_OFF && cfg.enabled && cfg.blockQUIC &&
         to && to->sa_family == AF_INET) {
         if (ntohs(((const struct sockaddr_in *)to)->sin_port) == 443) {
@@ -520,6 +537,22 @@ static ssize_t ytp_sendto(int fd, const void *buf, size_t len, int flags,
 static ssize_t ytp_sendmsg_impl(int fd, const struct msghdr *msg, int flags) {
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
+
+    if (msg && msg->msg_name && gUdpLogLeft > 0) {
+        const struct sockaddr *to = (const struct sockaddr *)msg->msg_name;
+        if (to->sa_family == AF_INET) {
+            const struct sockaddr_in *a = (const struct sockaddr_in *)to;
+            uint16_t p = ntohs(a->sin_port);
+            if (p == 443 || p == 53) {
+                gUdpLogLeft--;
+                char ip[64] = {0};
+                inet_ntop(AF_INET, &a->sin_addr, ip, sizeof(ip));
+                YTPLogLine("udp(sendmsg): %s:%u%s", ip, p,
+                           (cfg.blockQUIC && p == 443) ? " → 阻断 QUIC" : "");
+            }
+        }
+    }
+
     if (cfg.scope > YTP_SCOPE_OFF && cfg.enabled && cfg.blockQUIC && msg && msg->msg_name) {
         const struct sockaddr *to = (const struct sockaddr *)msg->msg_name;
         if (to->sa_family == AF_INET &&
@@ -686,6 +719,11 @@ static void ytp_scan_image_at(uint32_t index) {
     const struct mach_header *header = _dyld_get_image_header(index);
     intptr_t slide = _dyld_get_image_vmaddr_slide(index);
     if (!header) return;
+
+    // 跳过自己。改自己的 __got 没有任何意义，还会让本 dylib 内部的调用
+    // 绕回 ytp_connect，白白占日志、扰乱判断。
+    const char *imgPath = _dyld_get_image_name(index);
+    if (imgPath && strstr(imgPath, "IOSAppProxy") != NULL) return;
 
     uint32_t magic = 0;
     if (!ytp_read_mem((uintptr_t)header, &magic, sizeof(magic))) return;
@@ -1015,6 +1053,21 @@ static void ytp_install_body(void) {
                    cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
                    cfg.host, (unsigned int)cfg.port);
 
+        // 装得早（0.25 秒）就可能撞上 cfprefsd 还没把 plist 读出来。
+        // 这时候别认命，短间隔重试几次 —— 晚装上几百毫秒，总比一条都拦不到强。
+        if (!cfg.ready) {
+            static int sReadyRetries = 0;
+            if (sReadyRetries < 8) {
+                sReadyRetries++;
+                YTPLogLine("bg: 配置还没就绪（第 %d 次），0.4 秒后重试", sReadyRetries);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                               ytp_work_queue(), ^{
+                    ytp_install_body();
+                });
+                return;
+            }
+        }
+
         @try {
             ytp_install_hooks();
         } @catch (NSException *e) {
@@ -1048,12 +1101,12 @@ static void ytp_install_body(void) {
 // 只在主线程调用
 static BOOL gInstallScheduled = NO;
 
-static void ytp_schedule_install(void) {
+static void ytp_schedule_install_after(double delay, const char *why) {
     if (gInstallScheduled) return;
     gInstallScheduled = YES;
 
-    YTPLogLine("ui: 安排安装，1.5 秒后在后台执行");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+    YTPLogLine("ui: 安排安装（%s），%.2f 秒后在后台执行", why, delay);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                    ytp_work_queue(), ^{
         ytp_install_body();
     });
@@ -1071,34 +1124,13 @@ __attribute__((constructor)) static void ytp_init(void) {
         g_engineDetail = @"未做任何 hook";
         YTPLogLine("ctor: SAFE_MODE，跳过全部 hook");
 #else
-        // 构造函数里什么都不做：不碰 UIKit、不读 NSUserDefaults、不装 hook、不扫镜像。
-        // 唯一动作是往主队列排一个轻量回调，用来注册「启动完成」通知。
-        //
-        // 为什么要等 App 启动完成再装 hook：
-        // hook 一装上，App 的所有 TCP 连接都要先跟代理握手。启动阶段的请求
-        // 又密又急（尤其是 YouTube 这种），只要代理慢一点、或者握手失败要
-        // fail-open，主线程的同步请求就会被拖死 —— 表现就是「打开 App 完全进不去」。
-        // 先让首屏直连起来，App 能进、能交互，再在后台把 hook 装上。
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @autoreleasepool {
-                [[NSNotificationCenter defaultCenter]
-                    addObserverForName:UIApplicationDidFinishLaunchingNotification
-                                object:nil
-                                 queue:nil
-                            usingBlock:^(__unused NSNotification *note) {
-                    ytp_schedule_install();
-                }];
-
-                // 兜底：万一没收到启动完成通知，4 秒后也装
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                             (int64_t)(4.0 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    ytp_schedule_install();
-                });
-
-                YTPLogLine("ui: 已注册启动完成回调，等 App 起来再装 hook");
-            }
-        });
+        // 越早装越好。
+        // 1.5.4 的日志证明：YouTube 启动后头 6 秒就把 TCP 连接全建好了
+        // （HTTP/2 长连接复用），之后再也不会调用 connect。等 App 启动完成
+        // 才装，装上的那一刻就已经晚了 —— 一条也拦不到，表现就是「装上
+        // 13 处但代理完全不生效」。
+        // 扫描 794 个镜像实测 75ms，放后台队列完全赶得及第一批连接。
+        ytp_schedule_install_after(0.25, "启动早期");
 #endif
 
         // 手势入口两种模式都要有（安全版就是靠它进设置界面的）。
