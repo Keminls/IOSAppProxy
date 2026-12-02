@@ -1,0 +1,8 @@
+# Theos 构建产物
+.theos/
+packages/
+*.deb
+
+# 系统垃圾
+.DS_Store
+Thumbs.db

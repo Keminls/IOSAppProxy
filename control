@@ -1,0 +1,9 @@
+Package: com.keminl.ytproxy
+Name: YTProxy
+Version: 1.1.0
+Architecture: iphoneos-arm
+Description: 给任意注入的 App 单独挂 SOCKS5 代理，每个 App 配置独立，可在 App 内手动改服务器
+Maintainer: keminl
+Author: keminl
+Section: Tweaks
+Depends: mobilesubstrate

@@ -1,0 +1,29 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+
+      - name: Build rootless deb
+        run: make clean package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          cp packages/*.deb out/ 2>/dev/null || true
+          find .theos/obj -name "YTProxy.dylib" -exec cp {} out/ \;
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YTProxy
+          path: out
+          if-no-files-found: error

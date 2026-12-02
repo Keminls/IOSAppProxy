@@ -1,0 +1,15 @@
+<!--
+  仅在「用 deb 装进 DynamicLibraries / 需要 Substrate 自己决定注入谁」时才会用到这个文件。
+
+  TrollFools / LCSign / 轻松签 这类「直接往 App 二进制里写 LC_LOAD_DYLIB」的注入方式
+  根本不读 Filter，注入到哪个 App 就只在哪个 App 生效，所以本工程默认不带这个文件。
+
+  要打包成 deb 并指定生效范围时，把本文件改名为 YTProxy.plist 再 build：
+
+  只对指定 App 生效：
+  { Filter = { Bundles = ( "com.google.ios.youtube", "com.tencent.xin" ); }; }
+
+  对所有 App 生效（注意：会接管全机 TCP，谨慎）：
+  { Filter = { }; }
+-->
+{ Filter = { Bundles = ( "com.google.ios.youtube" ); }; }
