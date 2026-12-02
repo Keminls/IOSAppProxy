@@ -1,20 +1,19 @@
 //
 //  YTPDNSRelay.h
-//  本机 DNS 中继：把 App 发往公网 DNS 的 UDP 查询接到本机，再经代理用 TCP DNS 转发。
 //
-//  为什么需要它：Google 系 App（YouTube / Cronet）自带解析器，会直接往
-//  8.8.8.8 发 UDP DNS，完全不经过系统的 mDNSResponder。手机上开了代理、
-//  又是蜂窝网络时，这个包要么被丢、要么被污染，结果就是「接口全通但界面
-//  一片骨架屏」—— 一个域名都解析不出来，请求根本发不出去。
+//  ⚠️ v1.7.0：本机 DNS 中继整体停用，UDP 53 一律原样直连。
 //
-//  做法：connect() 看到目标是「公网 DNS + UDP 53」时，把目的地址改写成
-//  127.0.0.1:<本机端口>（IPv6 同理 ::1）。App 照旧发 UDP，我们在本机收下来，
-//  把同样的报文用 DNS-over-TCP 送进代理（SOCKS5 / HTTP 都支持 TCP 到 53），
-//  拿到应答再按原地址回给 App。App 的 socket 已经 connect 到本机端口，
-//  所以回包的源地址天然对得上，不用改它任何一行逻辑。
+//  1.6.3~1.6.5 里它把 DNS 的 connect 改写成本机中继端口，但中继端口
+//  从未收到过一条查询（日志里 "udp53 → 本机 DNS 中继" 与 "6 秒没收到
+//  任何查询" 同时出现）。对已 connect 的 UDP socket，App 再带地址 sendto
+//  会拿到 EISCONN，DNS 直接断掉 —— 表现就是「啥都打不开」。
 //
-//  兜底：代理那条路失败时，直接向 8.8.8.8 发一次普通 UDP 查询；两条都不通
-//  就什么都不回（跟今天一样，App 自己超时）。
+//  参考实现 PerAppProxy 完全不碰 DNS 也能开首页：NSURLSession 的域名
+//  解析走系统 mDNSResponder，Cronet 的 8.8.8.8 自检包通不通都不影响
+//  首页 API（那批请求走 127.0.0.1:1082 的 CONNECT，域名在请求头里）。
+//
+//  实现存档在 YTPDNSRelay.m 的 #if 0 块里，保留供日后参考；对外三个
+//  接口现在都是空实现（YTPDNSRewrite 永远返回 0）。
 //
 
 #import <Foundation/Foundation.h>

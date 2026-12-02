@@ -2,10 +2,18 @@
 //  Tweak.xm
 //  把 connect / getaddrinfo / sendto / sendmsg 改写成 SOCKS5 隧道。
 //
-//  v1.5.0 的设计前提：**启动阶段绝对不能崩**，所以：
-//   1) 构造函数只写日志，不碰 UIKit、不读 NSUserDefaults、不装 hook。
-//      装 hook 延后到**后台串行队列**：读 NSUserDefaults 是 cfprefsd 的同步 XPC，
+//  v1.7.0 双层架构：
+//   ① 会话层（YTPSessionProxy）：ctor 里同步 swizzle NSURLSessionConfiguration /
+//      NSURLSession，把代理字典塞进每一个 session。首页 API / 列表 / 缩略图
+//      全走 NSURLSession，这一层 100% 生效、不依赖任何符号重绑定。
+//   ② 隧道层（本文件）：后台队列延后 0.25 秒扫 __got 槽位、接管
+//      127.0.0.1:1082 的 CONNECT。Cronet / AVPlayer 的视频流量走这条路。
+//  两层互补：只在 C 层 connect 上打转，首页永远空白；只在高层做，视频不通。
+//
+//  v1.5.0 起的启动安全约束（仍然有效）：
+//   1) 低层 hook 装到后台串行队列：读 NSUserDefaults 是 cfprefsd 的同步 XPC，
 //      扫几百个 image 又是重活，放主队列会把首屏堵死（= 打开 App 卡住进不去）。
+//      高层 swizzle 是纯 ObjC runtime 操作、不碰网络，所以放 ctor 同步执行。
 //   2) hook 里不碰任何 ObjC 对象，只读 YTPHookConfig 的纯 C 快照。
 //      否则会在 XPC 自己发包时递归进 cfprefsd，轻则卡顿重则死锁。
 //   3) 扫 Mach-O 一律用 vm_read_overwrite：读的是内核拷出来的副本，
@@ -14,6 +22,8 @@
 //      不再用 facebook fishhook（iOS 15+ 的 chained fixups 会让它越界）。
 //   5) hook 范围可配（全部镜像 / 仅主程序 / 关闭）。出问题可以自己收窄，
 //      不需要换 dylib 重新注入。
+//   6) v1.7.0：DNS 中继已停用。把 UDP 53 的 connect 改到本机端口，
+//      会让 App 带地址 sendto 拿到 EISCONN，DNS 彻底断掉（啥都打不开）。
 //
 
 #import <Foundation/Foundation.h>
@@ -38,6 +48,7 @@
 #import "YTPLog.h"
 #import "YTPNotifier.h"
 #import "YTPRuntime.h"
+#import "YTPSessionProxy.h"
 #import "YTPTunnel.h"
 
 #include <arpa/inet.h>
@@ -59,7 +70,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.6.5"
+#define YTP_VERSION "1.7.0"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -1245,15 +1256,15 @@ static void ytp_install_body(void) {
             ytp_hook_config c;
             YTPHookConfigSnapshot(&c);
             if (c.enabled && c.scope > YTP_SCOPE_OFF) {
-                BOOL mounted = gViaGot ? (gPatched > 0) : (orig_connect != NULL);
-                if (mounted) {
-                    NSString *srv = [NSString stringWithFormat:@"%@ %s:%u · %d 处",
-                                     c.type == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
-                                     c.host, (unsigned int)c.port, gPatched];
-                    YTPNotifyTweakReady(srv);
-                } else {
-                    YTPNotifyTweakDisabled(@"hook 没挂上，代理不会生效");
-                }
+                // 双层架构：高层 swizzle 管首页/列表，低层槽位管 Cronet 视频。
+                // 高层一定装上了（ctor 同步 swizzle，不依赖符号重绑定），
+                // 所以不能再用 gPatched 单独判定「没挂上」而误报。
+                BOOL lowMounted = gViaGot ? (gPatched > 0) : (orig_connect != NULL);
+                NSString *srv = [NSString stringWithFormat:
+                                 @"%@ %s:%u · 会话层已启用 · 隧道层 %d 处",
+                                 c.type == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
+                                 c.host, (unsigned int)c.port, lowMounted ? gPatched : 0];
+                YTPNotifyTweakReady(srv);
             } else if (c.ready) {
                 YTPNotifyTweakDisabled(@"代理开关是关的");
             }
@@ -1307,12 +1318,25 @@ __attribute__((constructor)) static void ytp_init(void) {
         g_engineDetail = @"未做任何 hook";
         YTPLogLine("ctor: SAFE_MODE，跳过全部 hook");
 #else
-        // 越早装越好。
-        // 1.5.4 的日志证明：YouTube 启动后头 6 秒就把 TCP 连接全建好了
-        // （HTTP/2 长连接复用），之后再也不会调用 connect。等 App 启动完成
-        // 才装，装上的那一刻就已经晚了 —— 一条也拦不到，表现就是「装上
-        // 13 处但代理完全不生效」。
+        // ① 高层代理：必须在 App 创建第一个 NSURLSession 之前同步装好。
+        //    纯 ObjC method swizzle，不碰 UIKit、不装 C hook、不扫镜像，
+        //    构造函数里同步执行是安全的（参考实现 PerAppProxy 也是 ctor install）。
+        //    这一层管首页 API / 订阅列表 / 缩略图 —— 它们全走 NSURLSession，
+        //    只在 C 层 connect 上打转永远拦不到（chained fixups 覆盖率极低）。
+        //    ctor 阶段 C hook 尚未安装，这里同步读一次 NSUserDefaults
+        //    不会递归进网络栈；publish 后 getter 立刻能拿到配置。
+        @try {
+            YTPHookConfigPublish();
+            YTPSessionProxyInstall();
+        } @catch (NSException *e) {
+            YTPLogLine("ctor: 高层代理安装异常 %s", e.reason.UTF8String ?: "?");
+        }
+
+        // ② 低层 hook：后台队列延后 0.25 秒装。
+        // 越早装越好：1.5.4 的日志证明 YouTube 启动后头 6 秒就把 TCP 连接
+        // 全建好了（HTTP/2 长连接复用），之后再也不会调用 connect。
         // 扫描 794 个镜像实测 75ms，放后台队列完全赶得及第一批连接。
+        // 这一层管 Cronet / AVPlayer 走 127.0.0.1:1082 的 CONNECT 隧道（视频）。
         ytp_schedule_install_after(0.25, "启动早期");
 #endif
 

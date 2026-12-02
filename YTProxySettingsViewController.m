@@ -12,6 +12,7 @@
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
 #import "YTPRuntime.h"
+#import "YTPSessionProxy.h"
 #import "YTPTunnel.h"
 
 #pragma mark - 左右布局的输入行
@@ -603,10 +604,18 @@ static const uint16_t kYTPTestTargetPort   = 443;
                 ? [NSString stringWithFormat:@"\n本机代理接管：累计 %d 条，当前 %d 条",
                    lpTotal, YTPLocalProxyActiveCount()]
                 : @"";
+            // 双层架构：会话层管首页 / 列表 / 缩略图（NSURLSession），
+            // 隧道层管 Cronet / AVPlayer 的视频 CONNECT。分别显示，
+            // 用户能一眼看出是哪一层没生效。
+            NSString *layers = [NSString stringWithFormat:
+                @"\n会话层（首页/列表）：%@\n隧道层（视频 CONNECT）：%@",
+                (YTPSessionProxyInstalled() && [YTProxyConfig shared].enabled)
+                    ? @"已启用" : @"未启用",
+                dead ? @"未挂载" : [NSString stringWithFormat:@"已挂载（%@）", summary]];
             return [NSString stringWithFormat:
-                    @"App：%@\nHook：%@%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
-                    YTPCurrentBundleID(), summary, lp,
-                    dead ? @"\n⚠️ 本进程没有装上 hook，代理不会生效（只能测连通性）" : @""];
+                    @"App：%@%@%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
+                    YTPCurrentBundleID(), layers, lp,
+                    dead ? @"\n⚠️ 隧道层没挂上，视频可能走直连；会话层不受影响" : @""];
         }
         case YTPSectionServer:
             return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。保存后只影响新建立的连接。",

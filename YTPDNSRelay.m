@@ -1,5 +1,42 @@
 //
 //  YTPDNSRelay.m
+//
+//  ⚠️ 1.7.0：本机 DNS 中继整体停用，UDP 53 一律原样直连。
+//
+//  1.6.3~1.6.5 的日志里，connect 明明被改写成
+//    conn: [2001:4860:4860::8888]:53 udp53 → 本机 DNS 中继
+//  但中继端口同时报
+//    dns: 本机端口起来 6 秒没收到任何查询
+//  包根本没到中继。对已 connect 的 UDP socket，App 再带地址 sendto 会
+//  拿到 EISCONN 或直接发到改写后的 peer，DNS 查询既不成功也不超时 ——
+//  这就是「啥都打不开」的直接原因。
+//
+//  参考实现 PerAppProxy 完全不碰 DNS，首页 / 列表照样能开：NSURLSession
+//  的域名解析走系统 mDNSResponder（VPN 全局接管下可达），Cronet 的
+//  8.8.8.8 自检包通不通都不影响首页 API（那批请求走 127.0.0.1:1082 的
+//  CONNECT，域名在请求头里，不需要本地解析）。
+//
+//  这个中继从上线起就没成功处理过一条查询，只有破坏。下面的 #if 0 保留
+//  1.6.x 完整实现作为存档，编译时不产生任何符号。
+//
+
+#import "YTPDNSRelay.h"
+#import "YTPLog.h"
+
+int YTPDNSRewrite(const struct sockaddr *addr,
+                  struct sockaddr_storage *out,
+                  socklen_t *outLen) {
+    (void)addr; (void)out; (void)outLen;
+    return 0;
+}
+
+int YTPDNSRelayTotal(void)   { return 0; }
+int YTPDNSRelayOkCount(void) { return 0; }
+
+#if 0   // ===== 以下为 1.6.x 存档，不参与编译 =====
+
+//
+//  YTPDNSRelay.m
 //  见头文件。整体就三件事：本机收 UDP、经代理做 TCP DNS、把应答回给 App。
 //
 
@@ -552,6 +589,33 @@ static BOOL ytp_dns_is_relayable_v4(struct in_addr a) {
 int YTPDNSRewrite(const struct sockaddr *addr,
                   struct sockaddr_storage *out,
                   socklen_t *outLen) {
+    (void)addr; (void)out; (void)outLen;
+
+    // ⚠️ 1.7.0 起整个 DNS 中继停用，UDP 53 一律原样直连。
+    //
+    // 原因：1.6.3~1.6.5 的日志里，connect 明明被改写成
+    //   conn: [2001:4860:4860::8888]:53 udp53 → 本机 DNS 中继
+    // 但中继端口同时报
+    //   dns: 本机端口起来 6 秒没收到任何查询
+    // —— 包根本没到中继。对已 connect 的 UDP socket，App 再带地址 sendto
+    // 会拿到 EISCONN 或直接发到改写后的 peer，DNS 查询既不成功也不超时，
+    // 界面就是「啥都打不开」。
+    //
+    // 更关键的是：参考实现 PerAppProxy 完全不碰 DNS，首页 / 列表照样能开。
+    // 因为 NSURLSession 的域名解析走系统 mDNSResponder（VPN 全局接管下可达），
+    // Cronet 的 8.8.8.8 自检包通不通都不影响首页 API —— 那批请求走
+    // 127.0.0.1:1082 的 CONNECT，域名在请求头里，压根不需要本地解析。
+    //
+    // 结论：这个中继从上线起就没成功处理过一条查询，只有破坏。保留代码
+    // 作为存档，但对外永远返回「不改写」。
+    return 0;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+static int YTPDNSRewrite_disabled_impl(const struct sockaddr *addr,
+                                       struct sockaddr_storage *out,
+                                       socklen_t *outLen) {
     if (!addr || !out || !outLen) return 0;
 
     ytp_hook_config cfg;
@@ -593,3 +657,6 @@ int YTPDNSRewrite(const struct sockaddr *addr,
 
     return 0;
 }
+#pragma clang diagnostic pop
+
+#endif  // ===== 存档结束 =====
