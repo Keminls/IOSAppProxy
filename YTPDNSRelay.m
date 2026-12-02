@@ -266,6 +266,104 @@ static void ytp_dns_qname(const unsigned char *q, size_t qlen, char *out, size_t
     out[w] = '\0';
 }
 
+// 合成一个「占位 IP」（198.18.0.0/15，专门的基准测试网段，公网不会用）。
+// 只要同时登记 IP→域名，connect hook 反查到域名后就会用 SOCKS5 的域名 ATYP
+// 把解析交给代理侧，这个 IP 本身永远不会被真正连接。
+static uint32_t gDnsFakeSeq = 0;
+
+static struct in_addr ytp_dns_fake_ip(void) {
+    pthread_mutex_lock(&gDnsLock);
+    uint32_t n = ++gDnsFakeSeq;
+    pthread_mutex_unlock(&gDnsLock);
+    struct in_addr a;
+    a.s_addr = htonl(0xC6120000u + (n & 0x7FFF));
+    return a;
+}
+
+// 本地即时应答：不走网络，用系统解析器取 A 记录（取不到就给占位 IP），
+// 并把「IP → 域名」登记给 connect hook。
+//
+// 为什么不继续用「经代理 TCP 到 8.8.8.8:53」：
+//   · 很多代理/节点不放 53 出站，握手直接失败；
+//   · 直连 8.8.8.8 在蜂窝网络下也基本不通；
+//   · 两条腿各带 3s / 2s 超时，App 的 DNS 3 秒重试会被拖成一轮 5 秒。
+// 而这里根本不需要真解析 —— 所有外网 TCP 连接都会被 connect hook 改成
+// 「连代理 + 用域名握手」，App 拿到哪个 IP 都无所谓，只要域名映射在。
+// 所以本地合成应答是又快又稳的一条路，代理/直连只留作异常兜底。
+//
+// AAAA 查询返回「空 NOERROR」：立刻告诉 App 这个域名没有 IPv6，逼它回落
+// IPv4，比让它干等超时再重试强得多（也和 getaddrinfo 摘 AAAA 的策略一致）。
+static int ytp_dns_via_system(const unsigned char *q, size_t qlen,
+                              unsigned char *out, size_t outCap) {
+    if (qlen < 17 || outCap < qlen + 16) return -1;
+
+    // 定位 question 段结尾：QNAME(labels + 0) + QTYPE(2) + QCLASS(2)
+    size_t p = 12;
+    while (p < qlen && q[p]) {
+        size_t l = q[p];
+        if (l > 63 || p + 1 + l > qlen) return -1;
+        p += 1 + l;
+    }
+    if (p >= qlen) return -1;
+    p += 1;                       // 跳过 QNAME 终止 0
+    size_t qEnd = p + 4;          // QTYPE + QCLASS
+    if (qEnd > qlen || qEnd + 16 > outCap) return -1;
+
+    uint16_t qtype = (uint16_t)((q[p] << 8) | q[p + 1]);
+
+    memcpy(out, q, qEnd);
+    out[2] = 0x81; out[3] = 0x80;   // QR=1, RD=1, RA=1, RCODE=0
+    out[6] = 0;    out[7] = 0;      // ANCOUNT 先置 0
+    out[8] = 0;    out[9] = 0;      // NSCOUNT
+    out[10] = 0;   out[11] = 0;     // ARCOUNT（丢掉 EDNS0，App 会自行重试）
+
+    if (qtype != 1 && qtype != 255) {   // 不是 A / ANY：给空 NOERROR，立刻回落 IPv4
+        ytp_dns_log("qtype=%u → 空 NOERROR（逼 IPv4）", (unsigned)qtype);
+        return (int)qEnd;
+    }
+
+    char name[256];
+    ytp_dns_qname(q, qlen, name, sizeof(name));
+    if (!name[0]) return -1;
+
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct in_addr ips[8];
+    int count = 0;
+    if (getaddrinfo(name, NULL, &hints, &res) == 0 && res) {
+        for (struct addrinfo *ai = res; ai && count < 8; ai = ai->ai_next) {
+            if (ai->ai_family != AF_INET || !ai->ai_addr) continue;
+            ips[count++] = ((struct sockaddr_in *)ai->ai_addr)->sin_addr;
+        }
+        freeaddrinfo(res);
+    }
+    if (count == 0) ips[count++] = ytp_dns_fake_ip();
+
+    size_t off = qEnd;
+    for (int i = 0; i < count && off + 16 <= outCap; i++) {
+        out[off++] = 0xC0; out[off++] = 0x0C;   // NAME → 指向偏移 12 的 QNAME
+        out[off++] = 0x00; out[off++] = 0x01;   // TYPE = A
+        out[off++] = 0x00; out[off++] = 0x01;   // CLASS = IN
+        out[off++] = 0x00; out[off++] = 0x00;
+        out[off++] = 0x00; out[off++] = 0x3C;   // TTL = 60s
+        out[off++] = 0x00; out[off++] = 0x04;   // RDLENGTH = 4
+        memcpy(out + off, &ips[i], 4);
+        off += 4;
+        YTPRememberDomain(ips[i], name);        // connect hook 靠它把域名交给代理
+    }
+    int n = (int)(count > 0 ? count : 0);
+    out[6] = (unsigned char)((n >> 8) & 0xff);
+    out[7] = (unsigned char)(n & 0xff);
+
+    char first[32];
+    inet_ntop(AF_INET, &ips[0], first, sizeof(first));
+    ytp_dns_log("%s A → 本地合成 %d 条（首 IP %s，已登记域名映射）", name, n, first);
+    return (int)off;
+}
+
 static void *ytp_dns_worker(void *arg) {
     ytp_dns_job *job = (ytp_dns_job *)arg;
 
@@ -277,9 +375,15 @@ static void *ytp_dns_worker(void *arg) {
     ytp_dns_qname(job->q, job->qlen, qname, sizeof(qname));
 
     unsigned char answer[YTP_DNS_BUF];
-    int n = ytp_dns_via_proxy(job->q, job->qlen, answer, sizeof(answer));
-    const char *via = "代理";
+    // 本地合成应答是首选：毫秒级、不依赖代理放不放 53、不依赖蜂窝能不能到 8.8.8.8。
+    // 只有它构造不出来（畸形报文）才退回网络两条腿。
+    int n = ytp_dns_via_system(job->q, job->qlen, answer, sizeof(answer));
+    const char *via = "本地";
 
+    if (n <= 0) {
+        n = ytp_dns_via_proxy(job->q, job->qlen, answer, sizeof(answer));
+        via = "代理";
+    }
     if (n <= 0) {
         n = ytp_dns_via_direct(job->q, job->qlen, answer, sizeof(answer));
         via = "直连";
@@ -292,10 +396,14 @@ static void *ytp_dns_worker(void *arg) {
             pthread_mutex_lock(&gDnsLock);
             gDnsOk++;
             pthread_mutex_unlock(&gDnsLock);
-            ytp_dns_log("%s → %s 应答 %d 字节", qname[0] ? qname : "(未知)", via, n);
+            ytp_dns_log("%s → %s 应答 %d 字节已回给 App",
+                        qname[0] ? qname : "(未知)", via, n);
+        } else {
+            ytp_dns_log("%s → 应答回不去 App（sendto %s）",
+                        qname[0] ? qname : "(未知)", strerror(errno));
         }
     } else {
-        ytp_dns_log("%s → 两条腿都不通（代理和直连都没应答）", qname[0] ? qname : "(未知)");
+        ytp_dns_log("%s → 三条腿都不通（本地/代理/直连）", qname[0] ? qname : "(未知)");
     }
 
     pthread_mutex_lock(&gDnsLock);
@@ -344,8 +452,23 @@ static void *ytp_dns_loop(void *arg) {
     int sock = (int)(intptr_t)arg;
     YTPSetBypassHook(YES);
 
+    time_t started = time(NULL);
+    BOOL sawAny = NO, warned = NO;
     unsigned char buf[YTP_DNS_BUF];
     for (;;) {
+        // 用 poll 开窗，才能区分「App 根本没把查询发到本机」和
+        // 「查询发了但没答上」—— 之前这两种情况日志里长得一模一样。
+        struct pollfd pf = { .fd = sock, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pf, 1, 2000);
+        if (pr < 0) { if (errno == EINTR) continue; usleep(50 * 1000); continue; }
+        if (pr == 0) {
+            if (!sawAny && !warned && time(NULL) - started >= 6) {
+                warned = YES;
+                ytp_dns_log("本机端口起来 6 秒没收到任何查询（App 可能用 sendto 带地址直发）");
+            }
+            continue;
+        }
+
         struct sockaddr_storage from;
         socklen_t fromLen = sizeof(from);
         ssize_t n = recvfrom(sock, buf, sizeof(buf), 0,
@@ -355,6 +478,8 @@ static void *ytp_dns_loop(void *arg) {
             usleep(50 * 1000);
             continue;
         }
+        sawAny = YES;
+        ytp_dns_log("收到 DNS 查询 %zd 字节", n);
         ytp_dns_dispatch(sock, &from, fromLen, buf, (size_t)n);
     }
     return NULL;

@@ -59,7 +59,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.6.3"
+#define YTP_VERSION "1.6.4"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -550,6 +550,22 @@ static ssize_t ytp_sendto_impl(int fd, const void *buf, size_t len, int flags,
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
 
+    // DNS：Cronet 这类自带解析器用 sendto 每次带目的地址发包，
+    // 只在 connect 里改写目标是不够的（带地址会覆盖 connected peer）。
+    // 这里把公网 UDP 53 的报文也导进本机中继。
+    if (to && (to->sa_family == AF_INET || to->sa_family == AF_INET6)) {
+        int st = 0; socklen_t stl = sizeof(st);
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &stl);
+        if (st == SOCK_DGRAM) {
+            struct sockaddr_storage relay;
+            socklen_t relayLen = 0;
+            if (YTPDNSRewrite(to, &relay, &relayLen)) {
+                return orig_sendto(fd, buf, len, flags,
+                                   (const struct sockaddr *)&relay, relayLen);
+            }
+        }
+    }
+
     // QUIC 走的是 sendto/connect(UDP)，不经过 TCP 的 connect。
     // 记下 443/53 这两个端口，就能判断「视频流量到底有没有被 QUIC 绕开」。
     if (to && to->sa_family == AF_INET && gUdpLogLeft > 0) {
@@ -590,6 +606,23 @@ static ssize_t ytp_sendto(int fd, const void *buf, size_t len, int flags,
 static ssize_t ytp_sendmsg_impl(int fd, const struct msghdr *msg, int flags) {
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
+
+    // 同 sendto：带 msg_name 的 UDP DNS 也要导进本机中继
+    if (msg && msg->msg_name) {
+        const struct sockaddr *to = (const struct sockaddr *)msg->msg_name;
+        int st = 0; socklen_t stl = sizeof(st);
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &stl);
+        if (st == SOCK_DGRAM) {
+            struct sockaddr_storage relay;
+            socklen_t relayLen = 0;
+            if (YTPDNSRewrite(to, &relay, &relayLen)) {
+                struct msghdr m = *msg;
+                m.msg_name = &relay;
+                m.msg_namelen = relayLen;
+                return orig_sendmsg(fd, &m, flags);
+            }
+        }
+    }
 
     if (msg && msg->msg_name && gUdpLogLeft > 0) {
         const struct sockaddr *to = (const struct sockaddr *)msg->msg_name;
