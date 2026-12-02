@@ -9,12 +9,15 @@
 | 文件 | 作用 |
 |---|---|
 | `Tweak.xm` | 全部逻辑：配置读写、SOCKS5 握手、connect/getaddrinfo 挂钩、三指双击面板 |
-| `Filter.plist.example` | 只在「打 deb 包、靠 Substrate 注入」时才需要，改名成 `YTProxy.plist` 使用 |
+| `fishhook.c` / `fishhook.h` | Facebook 的符号重绑定库（BSD），没有 substrate/ElleKit 时的兜底方案 |
+| `YTProxy.plist` | MobileSubstrate 的注入过滤。`make package` 打 deb 时**必须**有它，否则 staging 阶段直接报 `missing a filter property list` |
 | `Makefile` | Theos 构建脚本，arm64 + arm64e，iOS 14+ |
 | `control` | deb 元信息 |
 | `.github/workflows/build.yml` | 没有 Mac 就用 GitHub Actions 云端编译 |
 
-> 目录里**故意没有** `YTProxy.plist`。TrollFools / LCSign / 轻松签这类注入方式是直接往 App 的 Mach-O 里写 `LC_LOAD_DYLIB`，根本不读 Filter，注入谁就只在谁里面加载。带着 Filter 反而会让人误以为只对 YouTube 生效。
+> 关于 `YTProxy.plist`：它**只影响 deb 的注入范围**，不影响 dylib。TrollFools / LCSign / 轻松签这类注入方式直接往 App 的 Mach-O 里写 `LC_LOAD_DYLIB`，根本不读 Filter——注入谁就只在谁里面加载。但 Theos 在 `make package` 时强制要求存在这个文件，所以必须留着。
+>
+> 默认只写了 `com.google.ios.youtube`。想换成别的 App，改里面的 bundle id；留空数组 `() ` 等于全机接管所有 App 的 TCP，别那么干。
 
 ## 怎么打包出 dylib
 
@@ -22,7 +25,7 @@
 
 1. 新建一个 GitHub 仓库，把本目录**全部内容**推上去（含 `.github/workflows/build.yml`）；
 2. 仓库页 → **Actions** → 左侧选 `Build` → 右上 **Run workflow**；
-3. 大约 2 分钟后，进这次 run 的页面，底部 **Artifacts** 下载 `YTProxy`；
+3. 大约 3 分钟后，进这次 run 的页面，底部 **Artifacts** 下载 `dylib`；
 4. 解压得到两个文件：
    - `YTProxy.dylib` ← 直接拿去注入
    - `*.deb` ← 越狱用（rootless）
@@ -71,13 +74,13 @@ Sileo 装 deb（注意：deb 方式需要 Filter，见下），或手动把 dyli
 `/Library/MobileSubstrate/DynamicLibraries/`（rootful），然后 `ldrestart`。
 
 **deb 方式的注入范围**
-把 `Filter.plist.example` 改名为 `YTProxy.plist`，按里面的注释填 bundle id：
+改 `YTProxy.plist` 里的 bundle id 数组即可（一个 App 写一个，可写多个）：
 
 ```xml
 { Filter = { Bundles = ( "com.google.ios.youtube", "com.tencent.xin" ); }; }
 ```
 
-不写 Filter 就是全机生效（所有 App 的 TCP 都走代理），那不是你要的效果。
+写成空数组 `()` 就是全机生效（所有 App 的 TCP 都走代理），那不是你要的效果。
 
 ## 使用
 
@@ -114,8 +117,33 @@ static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.ytprox
 - **IPv6 不代理**：目标为 `AF_INET6` 时直接放行。有原生 IPv6 的网络可能被绕过。要堵死就在 `ytp_connect` 里对 v6 返回 `ENETUNREACH` 逼它回落 v4，或路由器关 v6。
 - **同步握手**：占用发起连接的线程，代理不通最多卡 6 秒。局域网代理一般 10ms 内完成，跨公网建议把 `tv_sec` 调小到 2~3。
 - **只管 TCP**：原生 UDP 业务（游戏、BT）不代理。
-- **依赖 Substrate/ElleKit**：`MSHookFunction` 需要 hook 框架。TrollStore 设备上通常由 ElleKit 提供；纯 TrollStore 裸机如果注入后没反应，先确认 ElleKit 装了。想彻底去依赖可以改用 fishhook 重绑定符号，但只对主二进制的惰性符号有效，覆盖面比 inline hook 小。
+- **不再依赖 Substrate/ElleKit 加载**：v1.2.0 起不链接 `libsubstrate`，改为运行时 `dlopen` 探测 ElleKit / Substrate / libhooker。找不到 hook 引擎时只打日志、不接管网络，**不会再闪退**。这也顺带解决了「注入器只搬 dylib 不搬依赖 → dyld 找不到 libsubstrate → App 秒退」这个最常见的坑。
 - **密码明文**：prefs plist 里是明文，别截图外发。
+
+## 兼容性
+
+| 环境 | 能不能用 | 走哪条路 |
+|---|---|---|
+| 越狱设备（Dopamine / palera1n 等） | ✅ 完整功能 | ElleKit 提供 `MSHookFunction`，inline hook 全覆盖，手势面板可用 |
+| TrollStore + TrollFools（iOS ≤ 17.0） | ⚠️ 能用，功能打折 | 没有 hook 引擎，自动退回 fishhook 符号重绑定；只能覆盖 import 了 `connect` 的镜像，手势面板不可用 |
+| 自签重打包（Sideloadly / Esign） | ⚠️ 同上 | 注入后重签 IPA，fishhook 路线 |
+| iOS 18 及以上 | ❌ TrollStore 不可用 | 官方注入链路已经没了，只能自签重打包，或等越狱 |
+
+**关于 iPhone 17 / iOS 27**：TrollStore 的上限是 iOS 17.0，iOS 27 上没有任何注入器可用。要在新机上跑，唯一现实路径是把 dylib 注入到一个已解密的 YouTube IPA 里，再用自己的证书重签安装（Esign / Sideloadly）。本工程编译时已经保留 **arm64e** 切片，`minos` 是 14.0，所以二进制本身在 iOS 27 / A19 上能加载；能不能真的接管流量，取决于那时 YouTube 是否还通过 `connect()` 出网。
+
+## 注入后闪退怎么查
+
+先看崩溃日志：设置 → 隐私与安全性 → 分析与改进 → 分析数据 → 找 App 名的 `.ips`，看头两行。
+
+| 日志特征 | 原因 | 处理 |
+|---|---|---|
+| `Library not loaded: /var/jb/usr/lib/libsubstrate.dylib` | dylib 硬链接了 substrate，注入器没搬依赖 | v1.2.0 已修（改为运行时 dlsym） |
+| `EXC_BAD_ACCESS` 在 `dyld` / `_dyld_start` | 依赖或签名问题 | 用 TrollFools 重新注入，让它自己重签 |
+| `Code Signature Invalid` | 签名被破坏 | 同上；不要手动塞文件 |
+| 崩溃栈在 `ytp_*` 函数里 | 钩子逻辑问题 | 把栈贴出来 |
+
+如果 v1.2.0 仍然秒退，且日志里没有 `[YTProxy]` 字样，说明连构造函数都没跑到，问题在加载层（依赖/签名/架构），与代理逻辑无关。
+
 
 ## 调试
 
@@ -123,6 +151,8 @@ static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.ytprox
 log stream --predicate 'eventMessage CONTAINS "YTProxy"' --level debug
 ```
 
-正常应看到：`[YTProxy] loaded -> 192.168.3.9:7891 enabled=1 blockQUIC=1`。
+正常应看到：`[YTProxy] loaded -> 192.168.3.9:7891 enabled=1 blockQUIC=1 gesture=1`。
+
+如果看到 `没有可用的 hook 引擎`，说明设备上既没有 ElleKit 也没有 Substrate——纯 TrollStore 裸机就是这种情况，需要在 TrollFools 注入时一并注入 `libellekit.dylib`，或先装好 ElleKit。
 
 连不上按这个顺序查：手机能否直连代理（`nc -vz 192.168.3.9 7891`）→ 代理是否允许局域网接入（Clash 系注意"允许局域网连接"开关）→ 是否只监听 127.0.0.1 → 改完配置有没有杀掉 App 重开（已建立的连接不会迁移）。

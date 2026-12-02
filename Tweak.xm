@@ -1,7 +1,10 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
-#import <substrate.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+
+#import "fishhook.h"
 
 #import <sys/socket.h>
 #import <sys/time.h>
@@ -13,6 +16,41 @@
 #import <errno.h>
 #import <string.h>
 #import <pthread.h>
+
+#pragma mark - Hook 引擎（运行时解析，不硬依赖 libsubstrate）
+
+// 关键点：不链接 substrate。注入器只搬 dylib、不搬依赖，
+// 一旦 dyld 找不到 /var/jb/usr/lib/libsubstrate.dylib，App 会直接闪退，
+// 连日志都来不及打。所以改成运行时 dlopen + dlsym，找不到就安静退出。
+typedef void (*ytp_MSHookFunction_t)(void *symbol, void *replace, void **result);
+typedef void (*ytp_MSHookMessageEx_t)(Class cls, SEL sel, IMP imp, IMP *result);
+
+static ytp_MSHookFunction_t  pMSHookFunction  = NULL;
+static ytp_MSHookMessageEx_t pMSHookMessageEx = NULL;
+
+static BOOL ytp_resolve_hook_engine(void) {
+    static const char *candidates[] = {
+        "/var/jb/usr/lib/libellekit.dylib",     // rootless + ElleKit（TrollStore 常见）
+        "/usr/lib/libellekit.dylib",
+        "/var/jb/usr/lib/libsubstrate.dylib",   // rootless 越狱
+        "/usr/lib/libsubstrate.dylib",          // rootful 越狱
+        "/var/jb/usr/lib/libhooker.dylib",
+        "/usr/lib/libhooker.dylib",
+        NULL
+    };
+    for (int i = 0; candidates[i]; i++) {
+        void *h = dlopen(candidates[i], RTLD_NOW | RTLD_NOLOAD);
+        if (!h) h = dlopen(candidates[i], RTLD_NOW);
+        if (!h) continue;
+        if (!pMSHookFunction)  pMSHookFunction  = (ytp_MSHookFunction_t)dlsym(h, "MSHookFunction");
+        if (!pMSHookMessageEx) pMSHookMessageEx = (ytp_MSHookMessageEx_t)dlsym(h, "MSHookMessageEx");
+        if (pMSHookFunction && pMSHookMessageEx) return YES;
+    }
+    if (!pMSHookFunction)  pMSHookFunction  = (ytp_MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (!pMSHookMessageEx) pMSHookMessageEx = (ytp_MSHookMessageEx_t)dlsym(RTLD_DEFAULT, "MSHookMessageEx");
+    return (pMSHookFunction != NULL);
+}
+
 
 #pragma mark - 配置
 
@@ -281,8 +319,12 @@ static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo
 static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
 static ssize_t (*orig_sendmsg)(int, const struct msghdr *, int);
 
-static int ytp_getaddrinfo(const char *node, const char *service,
-                           const struct addrinfo *hints, struct addrinfo **res) {
+// 线程级重入闸门：钩子里读配置会走 cfprefsd 的 XPC，
+// 而 XPC 自己又调 sendmsg/sendto，不挡住就是无限递归 + dispatch_once 死锁。
+static __thread int t_in_ytp = 0;
+
+static int ytp_getaddrinfo_impl(const char *node, const char *service,
+                                const struct addrinfo *hints, struct addrinfo **res) {
     int r = orig_getaddrinfo(node, service, hints, res);
     if (r == 0 && res && *res && node) {
         for (struct addrinfo *ai = *res; ai; ai = ai->ai_next) {
@@ -291,6 +333,19 @@ static int ytp_getaddrinfo(const char *node, const char *service,
             }
         }
     }
+    return r;
+}
+
+static int ytp_getaddrinfo(const char *node, const char *service,
+                           const struct addrinfo *hints, struct addrinfo **res) {
+    if (!orig_getaddrinfo) {
+        for (int i = 0; i < 200 && !orig_getaddrinfo; i++) usleep(500);
+        if (!orig_getaddrinfo) return EAI_AGAIN;
+    }
+    if (t_in_ytp) return orig_getaddrinfo(node, service, hints, res);
+    t_in_ytp = 1;
+    int r = ytp_getaddrinfo_impl(node, service, hints, res);
+    t_in_ytp = 0;
     return r;
 }
 
@@ -305,13 +360,14 @@ static BOOL ytp_resolve_proxy(YTProxyConfig *cfg, struct sockaddr_in *out) {
     hints.ai_family   = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = NULL;
+    if (!orig_getaddrinfo) return NO;
     if (orig_getaddrinfo(cfg.host.UTF8String, NULL, &hints, &res) != 0 || !res) return NO;
     out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
     freeaddrinfo(res);
     return YES;
 }
 
-static int ytp_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) {
     YTProxyConfig *cfg = [YTProxyConfig shared];
     if (!cfg.enabled || !addr) return orig_connect(fd, addr, len);
     if (addr->sa_family != AF_INET) return orig_connect(fd, addr, len);  // IPv6 暂直连
@@ -374,8 +430,21 @@ static int ytp_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     return 0;
 }
 
-static ssize_t ytp_sendto(int fd, const void *buf, size_t len, int flags,
-                          const struct sockaddr *to, socklen_t tolen) {
+static int ytp_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    // 钩子已装上但原函数指针还没回填的极短窗口：等一下，绝不解引用空指针
+    if (!orig_connect) {
+        for (int i = 0; i < 200 && !orig_connect; i++) usleep(500);
+        if (!orig_connect) { errno = EAGAIN; return -1; }
+    }
+    if (t_in_ytp) return orig_connect(fd, addr, len);
+    t_in_ytp = 1;
+    int r = ytp_connect_impl(fd, addr, len);
+    t_in_ytp = 0;
+    return r;
+}
+
+static ssize_t ytp_sendto_impl(int fd, const void *buf, size_t len, int flags,
+                               const struct sockaddr *to, socklen_t tolen) {
     YTProxyConfig *cfg = [YTProxyConfig shared];
     if (cfg.enabled && cfg.blockQUIC && to && to->sa_family == AF_INET) {
         if (ntohs(((const struct sockaddr_in *)to)->sin_port) == 443) {
@@ -386,7 +455,20 @@ static ssize_t ytp_sendto(int fd, const void *buf, size_t len, int flags,
     return orig_sendto(fd, buf, len, flags, to, tolen);
 }
 
-static ssize_t ytp_sendmsg(int fd, const struct msghdr *msg, int flags) {
+static ssize_t ytp_sendto(int fd, const void *buf, size_t len, int flags,
+                          const struct sockaddr *to, socklen_t tolen) {
+    if (!orig_sendto) {
+        for (int i = 0; i < 200 && !orig_sendto; i++) usleep(500);
+        if (!orig_sendto) { errno = EAGAIN; return -1; }
+    }
+    if (t_in_ytp) return orig_sendto(fd, buf, len, flags, to, tolen);
+    t_in_ytp = 1;
+    ssize_t r = ytp_sendto_impl(fd, buf, len, flags, to, tolen);
+    t_in_ytp = 0;
+    return r;
+}
+
+static ssize_t ytp_sendmsg_impl(int fd, const struct msghdr *msg, int flags) {
     YTProxyConfig *cfg = [YTProxyConfig shared];
     if (cfg.enabled && cfg.blockQUIC && msg && msg->msg_name) {
         const struct sockaddr *to = (const struct sockaddr *)msg->msg_name;
@@ -397,6 +479,34 @@ static ssize_t ytp_sendmsg(int fd, const struct msghdr *msg, int flags) {
         }
     }
     return orig_sendmsg(fd, msg, flags);
+}
+
+static ssize_t ytp_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (!orig_sendmsg) {
+        for (int i = 0; i < 200 && !orig_sendmsg; i++) usleep(500);
+        if (!orig_sendmsg) { errno = EAGAIN; return -1; }
+    }
+    if (t_in_ytp) return orig_sendmsg(fd, msg, flags);
+    t_in_ytp = 1;
+    ssize_t r = ytp_sendmsg_impl(fd, msg, flags);
+    t_in_ytp = 0;
+    return r;
+}
+
+#pragma mark - 兜底：fishhook 符号重绑定
+
+// 没有 substrate / ElleKit 时（纯 TrollStore、自签重打包）走这条路：
+// 逐个镜像改符号指针。rebind_symbols 会注册 dyld 回调，
+// 之后才加载的框架（Cronet、CFNetwork）也会被自动补上。
+static BOOL ytp_install_via_fishhook(void) {
+    struct rebinding rebinds[] = {
+        { "connect",     (void *)ytp_connect,     (void **)&orig_connect     },
+        { "getaddrinfo", (void *)ytp_getaddrinfo, (void **)&orig_getaddrinfo },
+        { "sendto",      (void *)ytp_sendto,      (void **)&orig_sendto      },
+        { "sendmsg",     (void *)ytp_sendmsg,     (void **)&orig_sendmsg     },
+    };
+    rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+    return (orig_connect != NULL);
 }
 
 #pragma mark - 配置面板
@@ -523,42 +633,64 @@ static void ytp_show_panel(void) {
 
 #pragma mark - 三指双击呼出
 
-%hook UIApplication
+// 原来用 %hook UIApplication，Logos 会硬链接 MSHookMessageEx，
+// 这里同样改成运行时解析，注入器没带 hook 引擎时只是没有手势，不会崩。
+static void (*orig_sendEvent)(id, SEL, UIEvent *);
 
-- (void)sendEvent:(UIEvent *)event {
-    if (event.type == UIEventTypeTouches) {
-        NSSet<UITouch *> *touches = [event allTouches];
-        if (touches.count >= 3) {
-            for (UITouch *touch in touches) {
-                if (touch.phase == UITouchPhaseBegan) {
-                    static NSTimeInterval lastTap = 0;
-                    NSTimeInterval now = CACurrentMediaTime();
-                    if (lastTap > 0 && (now - lastTap) < 0.7) {
-                        lastTap = 0;
-                        ytp_show_panel();
-                    } else {
-                        lastTap = now;
+static void ytp_sendEvent(id self, SEL _cmd, UIEvent *event) {
+    @try {
+        if (event.type == UIEventTypeTouches) {
+            NSSet<UITouch *> *touches = [event allTouches];
+            if (touches.count >= 3) {
+                static NSTimeInterval lastTap = 0;
+                for (UITouch *touch in touches) {
+                    if (touch.phase == UITouchPhaseBegan) {
+                        NSTimeInterval now = CACurrentMediaTime();
+                        if (lastTap > 0 && (now - lastTap) < 0.7) {
+                            lastTap = 0;
+                            ytp_show_panel();
+                        } else {
+                            lastTap = now;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
+    } @catch (NSException *e) {
+        // 手势识别出错不能影响 App 自己的事件分发
     }
-    %orig;
+    if (orig_sendEvent) orig_sendEvent(self, _cmd, event);
 }
-
-%end
 
 #pragma mark - 初始化
 
-%ctor {
-    MSHookFunction((void *)connect,      (void *)ytp_connect,      (void **)&orig_connect);
-    MSHookFunction((void *)getaddrinfo,  (void *)ytp_getaddrinfo,  (void **)&orig_getaddrinfo);
-    MSHookFunction((void *)sendto,       (void *)ytp_sendto,       (void **)&orig_sendto);
-    MSHookFunction((void *)sendmsg,      (void *)ytp_sendmsg,      (void **)&orig_sendmsg);
+__attribute__((constructor)) static void ytp_init(void) {
+    @autoreleasepool {
+        YTProxyConfig *cfg = [YTProxyConfig shared];
 
-    YTProxyConfig *cfg = [YTProxyConfig shared];
-    [cfg reload];
-    NSLog(@"[YTProxy] loaded -> %@:%u enabled=%d blockQUIC=%d",
-          cfg.host, cfg.port, cfg.enabled, cfg.blockQUIC);
+        if (ytp_resolve_hook_engine()) {
+            pMSHookFunction((void *)connect,     (void *)ytp_connect,     (void **)&orig_connect);
+            pMSHookFunction((void *)getaddrinfo, (void *)ytp_getaddrinfo, (void **)&orig_getaddrinfo);
+            pMSHookFunction((void *)sendto,      (void *)ytp_sendto,      (void **)&orig_sendto);
+            pMSHookFunction((void *)sendmsg,     (void *)ytp_sendmsg,     (void **)&orig_sendmsg);
+            NSLog(@"[YTProxy] inline hook 就绪（substrate/ellekit）");
+        } else if (ytp_install_via_fishhook()) {
+            NSLog(@"[YTProxy] 无 hook 引擎，已用 fishhook 兜底（手势面板不可用）");
+        } else {
+            NSLog(@"[YTProxy] 没有可用的 hook 方式，本次不做任何拦截");
+            return;
+        }
+
+        if (pMSHookMessageEx) {
+            Class cls = objc_getClass("UIApplication");
+            if (cls) {
+                pMSHookMessageEx(cls, @selector(sendEvent:), (IMP)ytp_sendEvent, (IMP *)&orig_sendEvent);
+            }
+        }
+
+        [cfg reload];
+        NSLog(@"[YTProxy] loaded -> %@:%u enabled=%d blockQUIC=%d gesture=%d",
+              cfg.host, cfg.port, cfg.enabled, cfg.blockQUIC, orig_sendEvent != NULL);
+    }
 }
