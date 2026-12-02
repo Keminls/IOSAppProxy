@@ -20,18 +20,11 @@ jobs:
         run: |
           mkdir -p out
           cp packages/*.deb out/ 2>/dev/null || true
-          # 按 lipo 里真实存在的架构切片，文件名直接对应架构：
-          #   IOSAppProxy-arm64.dylib   ← App Store 版 App（绝大多数）
-          #   IOSAppProxy-arm64e.dylib  ← arm64e 进程里的 App（A12 及以后机型）
-          seen=""
-          for f in $(find .theos -name "IOSAppProxy.dylib" 2>/dev/null); do
-            id=$(shasum "$f" | cut -d' ' -f1)
-            case "$seen" in *"$id"*) continue;; esac
-            seen="$seen $id"
-            for a in $(lipo -archs "$f"); do
-              lipo -thin "$a" "$f" -output "out/IOSAppProxy-$a.dylib"
-            done
-          done
+          # 切片逻辑在 scripts/collect-artifacts.sh 里，重点是排除 .dSYM：
+          # Theos 会在 .theos/obj/<arch>/IOSAppProxy.dylib.dSYM/Contents/Resources/DWARF/
+          # 下留一个同名文件，它不是 fat Mach-O，lipo -thin 会直接报
+          # "must be a fat file when the -thin option is specified"。
+          bash scripts/collect-artifacts.sh IOSAppProxy
           if [ -f out/IOSAppProxy-arm64.dylib ]; then
             cp out/IOSAppProxy-arm64.dylib out/IOSAppProxy.dylib
           fi
@@ -45,15 +38,7 @@ jobs:
 
       - name: Collect safe-mode artifacts
         run: |
-          seen=""
-          for f in $(find .theos -name "IOSAppProxy.dylib" 2>/dev/null); do
-            id=$(shasum "$f" | cut -d' ' -f1)
-            case "$seen" in *"$id"*) continue;; esac
-            seen="$seen $id"
-            for a in $(lipo -archs "$f"); do
-              lipo -thin "$a" "$f" -output "out/IOSAppProxy-safe-$a.dylib"
-            done
-          done
+          bash scripts/collect-artifacts.sh IOSAppProxy-safe
           ls -l out
 
       - name: Inspect dylib

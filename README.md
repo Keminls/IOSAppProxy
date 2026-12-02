@@ -20,6 +20,7 @@
 | `Makefile` | Theos 构建脚本，arm64 + arm64e，iOS 14+ |
 | `control` | deb 元信息 |
 | `.github/workflows/build.yml` | 没有 Mac 就用 GitHub Actions 云端编译 |
+| `scripts/collect-artifacts.sh` | CI 里收集 dylib 并按架构切片（排除 `.dSYM` 里的调试符号文件） |
 
 > 关于 `IOSAppProxy.plist`：它**只影响 deb 的注入范围**，不影响 dylib。TrollFools / LCSign / 轻松签这类注入方式直接往 App 的 Mach-O 里写 `LC_LOAD_DYLIB`，根本不读 Filter——注入谁就只在谁里面加载。但 Theos 在 `make package` 时强制要求存在这个文件，所以必须留着。
 >
@@ -243,6 +244,7 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 - **`@"..."` 和 `"..."` 不能拼接**：设置界面的日志自检串里混了 C 字符串字面量，改成全 `@"..."`。
 - **`YTPLogLine` 的格式注解换成 printf 规格**：原来是 `NS_FORMAT_FUNCTION`，编译器按 NSString 规则放行 `%@`，但实现里是 `vsnprintf`，`%@` 根本不会被替换（会原样输出）。现在改成 `__attribute__((format(printf, 1, 2)))`，这类错误在编译期就暴露；唯一一处 `%@` 已改成 `%s`。
 - 补 `#include <stdlib.h>` / `<sys/socket.h>`，不再靠别的头文件间接带进来。
+- **CI 收集产物换成 `scripts/collect-artifacts.sh`**：原来 `find .theos -name "IOSAppProxy.dylib"` 会连 `.theos/obj/<arch>/IOSAppProxy.dylib.dSYM/Contents/Resources/DWARF/IOSAppProxy.dylib` 一起捞出来，那是个调试符号文件、不是 fat Mach-O，`lipo -thin` 直接报 `must be a fat file when the -thin option is specified`。现在 `find` 用 `-prune` 剪掉 `.dSYM` 整棵子树，并且按 `lipo -archs` 的结果决定「拆切片」还是「直接改名复制」。
 
 ### v1.5.0
 
