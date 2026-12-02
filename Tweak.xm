@@ -4,7 +4,8 @@
 //
 //  v1.5.0 的设计前提：**启动阶段绝对不能崩**，所以：
 //   1) 构造函数只写日志，不碰 UIKit、不读 NSUserDefaults、不装 hook。
-//      装 hook 延后到主队列（App 已经起来之后）。
+//      装 hook 延后到**后台串行队列**：读 NSUserDefaults 是 cfprefsd 的同步 XPC，
+//      扫几百个 image 又是重活，放主队列会把首屏堵死（= 打开 App 卡住进不去）。
 //   2) hook 里不碰任何 ObjC 对象，只读 YTPHookConfig 的纯 C 快照。
 //      否则会在 XPC 自己发包时递归进 cfprefsd，轻则卡顿重则死锁。
 //   3) 扫 Mach-O 一律用 vm_read_overwrite：读的是内核拷出来的副本，
@@ -48,13 +49,14 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef YTP_SAFE_MODE
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.5.1"
+#define YTP_VERSION "1.5.3"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -199,12 +201,61 @@ static int ytp_fail_open(int fd, const struct sockaddr *addr, socklen_t len, int
 
 #pragma mark - Hook 实现
 
+// ---- 代理熔断 ----
+// 代理「连得上但握手失败」或者「压根不通」时，原来的逻辑是每条连接都等满 3 秒
+// 再回落直连。App 启动阶段几十条连接叠加起来就是几十秒白屏。
+// 连续失败 5 次就熔断 2 分钟，期间所有连接直接直连，成功一次立刻恢复。
+static pthread_mutex_t gBreakerLock   = PTHREAD_MUTEX_INITIALIZER;
+static int             gFailStreak    = 0;
+static time_t          gCoolUntil     = 0;
+
+static BOOL ytp_breaker_open(void) {
+    BOOL open = NO;
+    pthread_mutex_lock(&gBreakerLock);
+    open = (gCoolUntil > time(NULL));
+    pthread_mutex_unlock(&gBreakerLock);
+    return open;
+}
+
+static void ytp_breaker_note(BOOL success) {
+    pthread_mutex_lock(&gBreakerLock);
+    if (success) {
+        gFailStreak = 0;
+        gCoolUntil  = 0;
+    } else {
+        gFailStreak++;
+        if (gFailStreak >= 5) {
+            gFailStreak = 0;
+            gCoolUntil  = time(NULL) + 120;
+            YTPLogLine("connect: 连续失败，熔断 120 秒（这期间全部直连）");
+        }
+    }
+    pthread_mutex_unlock(&gBreakerLock);
+}
+
+// ---- 代理地址解析（带缓存）----
+// host 填域名时，原来每条连接都要 getaddrinfo 一次，等于把 DNS 往返
+// 摊到每一次请求上。缓存 60 秒，命中时只拿一把短锁。
+static pthread_mutex_t gProxyDnsLock = PTHREAD_MUTEX_INITIALIZER;
+static char            gProxyDnsHost[128] = {0};
+static struct in_addr  gProxyDnsAddr;
+static time_t          gProxyDnsAt = 0;
+
 static BOOL ytp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in *out) {
     memset(out, 0, sizeof(*out));
     out->sin_family = AF_INET;
     out->sin_port   = htons(cfg->port);
     if (!cfg->host[0]) return NO;
     if (inet_pton(AF_INET, cfg->host, &out->sin_addr) == 1) return YES;
+
+    pthread_mutex_lock(&gProxyDnsLock);
+    if (gProxyDnsHost[0] && strcmp(gProxyDnsHost, cfg->host) == 0 &&
+        (time(NULL) - gProxyDnsAt) < 60) {
+        out->sin_addr = gProxyDnsAddr;
+        pthread_mutex_unlock(&gProxyDnsLock);
+        return YES;
+    }
+    pthread_mutex_unlock(&gProxyDnsLock);
 
     if (!orig_getaddrinfo) return NO;
     struct addrinfo hints;
@@ -215,6 +266,12 @@ static BOOL ytp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in *ou
     if (orig_getaddrinfo(cfg->host, NULL, &hints, &res) != 0 || !res) return NO;
     out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
     freeaddrinfo(res);
+
+    pthread_mutex_lock(&gProxyDnsLock);
+    snprintf(gProxyDnsHost, sizeof(gProxyDnsHost), "%s", cfg->host);
+    gProxyDnsAddr = out->sin_addr;
+    gProxyDnsAt   = time(NULL);
+    pthread_mutex_unlock(&gProxyDnsLock);
     return YES;
 }
 
@@ -226,6 +283,9 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
     if (cfg.scope <= YTP_SCOPE_OFF) return orig_connect(fd, addr, len);
     if (!cfg.ready || !cfg.enabled) return orig_connect(fd, addr, len);
     if (addr->sa_family != AF_INET) return orig_connect(fd, addr, len);  // IPv6 暂直连
+
+    // 熔断期内不碰代理，直接直连
+    if (ytp_breaker_open()) return orig_connect(fd, addr, len);
 
     const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
     uint16_t dport = ntohs(sin->sin_port);
@@ -262,6 +322,7 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
 
     if (!ytp_connect_timeout(fd, (struct sockaddr *)&paddr, sizeof(paddr), 3)) {
         if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
+        ytp_breaker_note(NO);
         return ytp_fail_open(fd, addr, len, flags);
     }
 
@@ -272,8 +333,11 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
     if (!YTPHandshakeC(fd, cfg.type, domain, dport, cfg.user, cfg.pass)) {
         if (wasNonBlocking) fcntl(fd, F_SETFL, flags);
         errno = ECONNREFUSED;
+        ytp_breaker_note(NO);
         return ytp_fail_open(fd, addr, len, flags);
     }
+
+    ytp_breaker_note(YES);
 
     struct timeval none = { 0, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
@@ -285,7 +349,7 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
 
 static int ytp_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     if (!orig_connect) {
-        for (int i = 0; i < 200 && !orig_connect; i++) usleep(500);
+        for (int i = 0; i < 40 && !orig_connect; i++) usleep(200);   // 最多 8ms
         if (!orig_connect) { errno = EAGAIN; return -1; }
     }
     if (t_in_ytp) return orig_connect(fd, addr, len);
@@ -311,7 +375,7 @@ static int ytp_getaddrinfo_impl(const char *node, const char *service,
 static int ytp_getaddrinfo(const char *node, const char *service,
                            const struct addrinfo *hints, struct addrinfo **res) {
     if (!orig_getaddrinfo) {
-        for (int i = 0; i < 200 && !orig_getaddrinfo; i++) usleep(500);
+        for (int i = 0; i < 40 && !orig_getaddrinfo; i++) usleep(200);   // 最多 8ms
         if (!orig_getaddrinfo) return EAI_AGAIN;
     }
     if (t_in_ytp) return orig_getaddrinfo(node, service, hints, res);
@@ -338,7 +402,7 @@ static ssize_t ytp_sendto_impl(int fd, const void *buf, size_t len, int flags,
 static ssize_t ytp_sendto(int fd, const void *buf, size_t len, int flags,
                           const struct sockaddr *to, socklen_t tolen) {
     if (!orig_sendto) {
-        for (int i = 0; i < 200 && !orig_sendto; i++) usleep(500);
+        for (int i = 0; i < 40 && !orig_sendto; i++) usleep(200);   // 最多 8ms
         if (!orig_sendto) { errno = EAGAIN; return -1; }
     }
     if (t_in_ytp) return orig_sendto(fd, buf, len, flags, to, tolen);
@@ -364,7 +428,7 @@ static ssize_t ytp_sendmsg_impl(int fd, const struct msghdr *msg, int flags) {
 
 static ssize_t ytp_sendmsg(int fd, const struct msghdr *msg, int flags) {
     if (!orig_sendmsg) {
-        for (int i = 0; i < 200 && !orig_sendmsg; i++) usleep(500);
+        for (int i = 0; i < 40 && !orig_sendmsg; i++) usleep(200);   // 最多 8ms
         if (!orig_sendmsg) { errno = EAGAIN; return -1; }
     }
     if (t_in_ytp) return orig_sendmsg(fd, msg, flags);
@@ -629,30 +693,39 @@ static void ytp_reset_scan_cursor(void) {
     pthread_mutex_unlock(&gScanLock);
 }
 
+static dispatch_queue_t ytp_work_queue(void);   // 定义在文件后面
+
 // 用户改完「Hook 范围」后手动触发：把游标归零，按新范围把全部镜像重扫一遍。
 // 之前按「仅主程序」跳过的系统框架，这一轮才会被检查。
+// 注意：这里会重扫几百个 image，必须异步到后台队列，否则设置界面直接卡死。
 void YTPHookRescan(void) {
-    if (!gSpecCount) ytp_prepare_specs();
-    if (!gSpecCount) return;
+    dispatch_async(ytp_work_queue(), ^{
+        @autoreleasepool {
+            if (!gSpecCount) ytp_prepare_specs();
+            if (!gSpecCount) return;
 
-    // inline hook 是全局的，已经生效就不用再扫
-    if (pMSHookFunction && orig_connect && !gViaGot) return;
+            // inline hook 是全局的，已经生效就不用再扫
+            if (pMSHookFunction && orig_connect && !gViaGot) return;
 
-    gViaGot = YES;
-    ytp_reset_scan_cursor();
-    int added = ytp_scan_new_images();
-    YTPLogLine("got: 手动重扫，新替换 %d 处（累计 %d）", added, gPatched);
+            gViaGot = YES;
+            ytp_reset_scan_cursor();
+            int added = ytp_scan_new_images();
+            YTPLogLine("got: 手动重扫，新替换 %d 处（累计 %d）", added, gPatched);
 
-    if (gPatched > 0) {
-        g_engineName   = @"槽位重绑定";
-        g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
-    } else {
-        g_engineName   = @"未挂载";
-        g_engineDetail = @"这些镜像里没有可改写的导入槽位";
-    }
+            if (gPatched > 0) {
+                g_engineName   = @"槽位重绑定";
+                g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
+            } else {
+                g_engineName   = @"未挂载";
+                g_engineDetail = @"这些镜像里没有可改写的导入槽位";
+            }
+        }
+    });
 }
 
 #pragma mark - 安装
+
+static BOOL ytp_try_inline_hooks(void);
 
 static void ytp_install_hooks(void) {
     ytp_hook_config cfg;
@@ -677,25 +750,10 @@ static void ytp_install_hooks(void) {
         return;
     }
 
-    if (ytp_resolve_hook_engine() && pMSHookFunction) {
-        YTPLogLine("hook: 使用 inline hook（ElleKit / Substrate）");
-        @try {
-            pMSHookFunction((void *)connect,     (void *)ytp_connect,     (void **)&orig_connect);
-            pMSHookFunction((void *)getaddrinfo, (void *)ytp_getaddrinfo, (void **)&orig_getaddrinfo);
-            pMSHookFunction((void *)sendto,      (void *)ytp_sendto,      (void **)&orig_sendto);
-            pMSHookFunction((void *)sendmsg,     (void *)ytp_sendmsg,     (void **)&orig_sendmsg);
-        } @catch (NSException *e) {
-            YTPLogLine("hook: inline hook 异常 %s", e.reason.UTF8String ?: "?");
-        }
-        if (orig_connect) {
-            g_engineName   = @"ElleKit / Substrate";
-            g_engineDetail = @"inline hook";
-            return;
-        }
-        YTPLogLine("hook: inline hook 没成功，退回槽位重绑定");
-    }
-
-    YTPLogLine("hook: 没有 inline hook 引擎，改用槽位重绑定");
+    // ① 先走槽位重绑定。
+    // 只改 __got / __auth_got 里指向 connect 的那几个 8 字节槽位，不碰代码段，
+    // 不依赖任何 hook 框架，也不可能卡死。绝大多数 App 的第三方库（Cronet、
+    // 各种网络 SDK）都是通过导入槽位调 libsystem 的，覆盖率够用。
     gViaGot = YES;
     ytp_prepare_specs();
 
@@ -709,10 +767,22 @@ static void ytp_install_hooks(void) {
     if (gPatched > 0) {
         g_engineName   = @"槽位重绑定";
         g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
+        YTPLogLine("hook: 安装完成，引擎=槽位重绑定（%d 处）", gPatched);
         return;
     }
 
-    g_engineName   = @"未挂载";
+    // ② 一处都没换上，才拿 inline hook 当兜底（独立线程 + 5 秒超时）。
+    YTPLogLine("got: 一处都没换上，尝试 inline hook 兜底");
+    if (ytp_resolve_hook_engine() && ytp_try_inline_hooks()) {
+        gViaGot        = NO;
+        g_engineName   = @"ElleKit / Substrate";
+        g_engineDetail = @"inline hook";
+        YTPLogLine("hook: 安装完成，引擎=inline hook");
+        return;
+    }
+
+    // ③ 两条路都没成
+    g_engineName = @"未挂载";
     if (gAuthBlocked > 0) {
         g_engineDetail = @"App 是 arm64e，请换 arm64e 版 dylib";
         YTPLogLine("got: 命中的都是 arm64e 认证槽位，arm64 版没法签名 —— 请改用 arm64e 版 dylib");
@@ -723,6 +793,152 @@ static void ytp_install_hooks(void) {
 }
 
 #pragma mark - 初始化
+
+// 后台串行队列。
+// 这里要干的两件事都不能上主队列：
+//   1. YTPHookConfigPublish 读 NSUserDefaults，背后是 cfprefsd 的同步 XPC；
+//   2. 槽位重绑定要遍历几百个 image，每个 section 都 vm_read + 可能 vm_protect。
+// 放在主队列上，首屏就渲染不出来 —— 表现就是「打开 App 卡住进不去」。
+static dispatch_queue_t ytp_work_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        q = dispatch_queue_create("com.keminl.iosappproxy.work", attr);
+    });
+    return q;
+}
+
+// inline hook 兜底：放独立线程里跑，最多等 5 秒。
+//
+// 为什么必须这么写：1.5.1 的日志每条都 fflush 直写文件，最后一次启动停在
+// 「hook: 使用 inline hook（ElleKit / Substrate）」之后就一个字都没有了 ——
+// 说明 pMSHookFunction((void*)connect, ...) 这一行没返回。ElleKit 在对
+// libsystem 的 connect 做 inline patch 时（首次调用要自己初始化、要改代码段）
+// 会卡死，主线程被一起带走，App 完全无响应，20 秒后 watchdog 杀掉。
+// 再上层的 @try 也拦不住这种卡死，因为它不是异常，就是不走。
+//
+// 所以：不再信任它。只在一个可放弃的线程里试，超时就当它不存在。
+typedef struct {
+    const char *name;
+    void       *symbol;
+    void       *replace;
+    void      **result;
+} ytp_inline_job;
+
+// 只调用一次，放静态区，避免分离线程还在跑的时候栈已经回收
+static ytp_inline_job gInlineJobs[5];
+static dispatch_semaphore_t gInlineSem = NULL;
+
+static void *ytp_inline_thread(void *arg) {
+    @autoreleasepool {
+        ytp_inline_job *jobs = (ytp_inline_job *)arg;
+        for (int i = 0; jobs[i].name; i++) {
+            YTPLogLine("inline: 准备 hook %s", jobs[i].name);
+            pMSHookFunction(jobs[i].symbol, jobs[i].replace, jobs[i].result);
+            YTPLogLine("inline: %s 完成（原函数=%p）", jobs[i].name,
+                       jobs[i].result ? (void *)*jobs[i].result : NULL);
+        }
+    }
+    dispatch_semaphore_signal(gInlineSem);
+    return NULL;
+}
+
+static BOOL ytp_try_inline_hooks(void) {
+    if (!pMSHookFunction) return NO;
+
+    gInlineJobs[0] = (ytp_inline_job){ "connect",     (void *)connect,     (void *)ytp_connect,     (void **)&orig_connect };
+    gInlineJobs[1] = (ytp_inline_job){ "getaddrinfo", (void *)getaddrinfo, (void *)ytp_getaddrinfo, (void **)&orig_getaddrinfo };
+    gInlineJobs[2] = (ytp_inline_job){ "sendto",      (void *)sendto,      (void *)ytp_sendto,      (void **)&orig_sendto };
+    gInlineJobs[3] = (ytp_inline_job){ "sendmsg",     (void *)sendmsg,     (void *)ytp_sendmsg,     (void **)&orig_sendmsg };
+    gInlineJobs[4] = (ytp_inline_job){ NULL, NULL, NULL, NULL };
+
+    gInlineSem = dispatch_semaphore_create(0);
+
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, ytp_inline_thread, gInlineJobs);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        YTPLogLine("inline: 起不来线程 rc=%d，放弃 inline hook", rc);
+        return NO;
+    }
+
+    long timedOut = dispatch_semaphore_wait(
+        gInlineSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
+    if (timedOut != 0) {
+        YTPLogLine("inline: 5 秒没返回，ElleKit 卡住，不等了");
+        return NO;
+    }
+
+    YTPLogLine("inline: 全部返回，orig_connect=%p", (void *)orig_connect);
+    return (orig_connect != NULL);
+}
+
+// 真正干活的安装流程（只在后台队列执行）
+static void ytp_install_body(void) {
+    @autoreleasepool {
+        YTPLogLine("bg: 开始安装");
+
+        @try {
+            YTPHookConfigPublish();
+        } @catch (NSException *e) {
+            YTPLogLine("bg: 发布配置异常 %s", e.reason.UTF8String ?: "?");
+        }
+
+        ytp_hook_config cfg;
+        YTPHookConfigSnapshot(&cfg);
+        YTPLogLine("bg: 配置 enabled=%d scope=%s type=%s host=%s port=%u",
+                   cfg.enabled, ytp_scope_name(cfg.scope).UTF8String,
+                   cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
+                   cfg.host, (unsigned int)cfg.port);
+
+        @try {
+            ytp_install_hooks();
+        } @catch (NSException *e) {
+            YTPLogLine("bg: 装 hook 异常 %s", e.reason.UTF8String ?: "?");
+        }
+
+        YTPLogLine("bg: 引擎=%s", YTPHookSummary().UTF8String ?: "?");
+
+        // 后续新加载的框架（Cronet / WebKit 等）补扫几次。
+        // 不用 _dyld_register_func_for_add_image：那玩意在 dyld 持有锁的时候
+        // 回调进来，在回调里做 vm_protect 很不安全。
+        if (gViaGot) {
+            static const int kDelays[] = { 2, 5, 10, 20, 40 };
+            for (size_t i = 0; i < sizeof(kDelays) / sizeof(kDelays[0]); i++) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)kDelays[i] * NSEC_PER_SEC),
+                               ytp_work_queue(), ^{
+                    int added = ytp_scan_new_images();
+                    if (added > 0) {
+                        YTPLogLine("got: 补扫 +%d 处（累计 %d）", added, gPatched);
+                        g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
+                    }
+                });
+            }
+        }
+
+        YTPLogLine("bg: 安装结束");
+    }
+}
+
+// 只在主线程调用
+static BOOL gInstallScheduled = NO;
+
+static void ytp_schedule_install(void) {
+    if (gInstallScheduled) return;
+    gInstallScheduled = YES;
+
+    YTPLogLine("ui: 安排安装，1.5 秒后在后台执行");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   ytp_work_queue(), ^{
+        ytp_install_body();
+    });
+}
 
 __attribute__((constructor)) static void ytp_init(void) {
     YTPLogOpen();
@@ -736,57 +952,49 @@ __attribute__((constructor)) static void ytp_init(void) {
         g_engineDetail = @"未做任何 hook";
         YTPLogLine("ctor: SAFE_MODE，跳过全部 hook");
 #else
-        // 构造函数里不碰 UIKit、不读 NSUserDefaults、不装 hook。
-        // 装 hook 延后到主队列，App 起来之后再动，出问题也不会卡在 dyld 初始化阶段。
+        // 构造函数里什么都不做：不碰 UIKit、不读 NSUserDefaults、不装 hook、不扫镜像。
+        // 唯一动作是往主队列排一个轻量回调，用来注册「启动完成」通知。
+        //
+        // 为什么要等 App 启动完成再装 hook：
+        // hook 一装上，App 的所有 TCP 连接都要先跟代理握手。启动阶段的请求
+        // 又密又急（尤其是 YouTube 这种），只要代理慢一点、或者握手失败要
+        // fail-open，主线程的同步请求就会被拖死 —— 表现就是「打开 App 完全进不去」。
+        // 先让首屏直连起来，App 能进、能交互，再在后台把 hook 装上。
         dispatch_async(dispatch_get_main_queue(), ^{
-            YTPLogLine("ui: 主队列回调，准备初始化");
+            @autoreleasepool {
+                [[NSNotificationCenter defaultCenter]
+                    addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                object:nil
+                                 queue:nil
+                            usingBlock:^(__unused NSNotification *note) {
+                    ytp_schedule_install();
+                }];
 
-            @try {
-                YTPHookConfigPublish();
-            } @catch (NSException *e) {
-                YTPLogLine("ui: 发布配置异常 %s", e.reason.UTF8String ?: "?");
-            }
+                // 兜底：万一没收到启动完成通知，4 秒后也装
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(4.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    ytp_schedule_install();
+                });
 
-            ytp_hook_config cfg;
-            YTPHookConfigSnapshot(&cfg);
-            YTPLogLine("ui: 配置 enabled=%d scope=%s type=%s host=%s port=%u",
-                       cfg.enabled, ytp_scope_name(cfg.scope).UTF8String,
-                       cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
-                       cfg.host, (unsigned int)cfg.port);
-
-            @try {
-                ytp_install_hooks();
-            } @catch (NSException *e) {
-                YTPLogLine("ui: 装 hook 异常 %s", e.reason.UTF8String ?: "?");
-            }
-
-            YTPLogLine("ui: 引擎=%s", YTPHookSummary().UTF8String ?: "?");
-
-            @try {
-                [[YTPGestureController shared] start];
-                YTPLogLine("ui: 手势已就绪");
-            } @catch (NSException *e) {
-                YTPLogLine("ui: 挂手势异常 %s", e.reason.UTF8String ?: "?");
-            }
-
-            // 后续新加载的框架（Cronet / WebKit 等）补扫几次。
-            // 不用 _dyld_register_func_for_add_image：那玩意在 dyld 持有锁的时候
-            // 回调进来，在回调里做 vm_protect 很不安全。
-            if (gViaGot) {
-                static const int kDelays[] = { 2, 5, 10, 20 };
-                for (size_t i = 0; i < sizeof(kDelays) / sizeof(kDelays[0]); i++) {
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kDelays[i] * NSEC_PER_SEC),
-                                   dispatch_get_main_queue(), ^{
-                        int added = ytp_scan_new_images();
-                        if (added > 0) {
-                            YTPLogLine("got: 补扫 +%d 处（累计 %d）", added, gPatched);
-                            g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
-                        }
-                    });
-                }
+                YTPLogLine("ui: 已注册启动完成回调，等 App 起来再装 hook");
             }
         });
 #endif
+
+        // 手势入口两种模式都要有（安全版就是靠它进设置界面的）。
+        // 只在主队列注册，但「挂到哪个窗口」由它自己轮询解决，
+        // 不要求此刻已经有窗口 —— App 启动慢的时候窗口要好几秒才出来。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                @try {
+                    [[YTPGestureController shared] start];
+                    YTPLogLine("ui: 手势监视已启动");
+                } @catch (NSException *e) {
+                    YTPLogLine("ui: 挂手势异常 %s", e.reason.UTF8String ?: "?");
+                }
+            }
+        });
 
         YTPLogLine("ctor: 初始化结束");
     }

@@ -20,18 +20,28 @@ BOOL YTPGestureAvailable(void) {
 #pragma mark - 窗口 / 控制器查找
 
 static UIWindow *YTPKeyWindow(void) {
-    UIWindow *fallback = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+    UIApplication *app = UIApplication.sharedApplication;
+
+    NSMutableArray<UIWindow *> *all = [NSMutableArray array];
+    for (UIScene *scene in app.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *windowScene = (UIWindowScene *)scene;
-        for (UIWindow *window in windowScene.windows) {
-            if (window.windowLevel != UIWindowLevelNormal) continue;
-            if (window.isKeyWindow) return window;
-            if (!fallback) fallback = window;
-        }
-        if (fallback) break;
+        [all addObjectsFromArray:windowScene.windows];
     }
-    return fallback;
+    // connectedScenes 偶尔为空（启动极早期），退回老接口
+    if (all.count == 0) [all addObjectsFromArray:app.windows];
+
+    UIWindow *firstVisible = nil;
+    UIWindow *normalLevel  = nil;
+
+    for (UIWindow *window in all) {
+        if (window.isHidden || window.alpha < 0.01) continue;
+        if (window.isKeyWindow) return window;
+        if (!firstVisible) firstVisible = window;
+        // 不限死 UIWindowLevelNormal：有的 App 主窗口是 normal + 1
+        if (!normalLevel && window.windowLevel == UIWindowLevelNormal) normalLevel = window;
+    }
+    return firstVisible ?: normalLevel;
 }
 
 UIViewController *YTPTopViewController(void) {
@@ -53,6 +63,8 @@ UIViewController *YTPTopViewController(void) {
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, assign) BOOL settingsVisible;
 @property (nonatomic, strong, nullable) UILabel *toastLabel;
+@property (nonatomic, strong, nullable) dispatch_source_t attachTimer;
+@property (nonatomic, assign) NSInteger attachTicks;
 
 - (void)showToast:(NSString *)text;
 
@@ -94,21 +106,61 @@ UIViewController *YTPTopViewController(void) {
              object:nil];
 
     [self attachToKeyWindowIfNeeded];
+    [self startAttachWatchdog];
+}
 
-    // 构造函数一般比窗口创建更早，这里补几次重试
+// 窗口不一定什么时候才建好：YouTube 这类 App 启动 3 秒以上才出窗口很常见，
+// 而 UIApplicationDidBecomeActive 在我们注册监听之前就已经发过了，
+// 之后也不会再发。所以只靠「几个短重试 + 通知」必然挂不上，
+// 必须自己持续轮询到挂上为止。
+- (void)startAttachWatchdog {
+    if (self.attachTimer) return;
+
+    dispatch_source_t timer =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!timer) return;
+
+    self.attachTimer = timer;
+    self.attachTicks = 0;
+
     __weak typeof(self) weakSelf = self;
-    for (NSInteger i = 1; i <= 5; i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [weakSelf attachToKeyWindowIfNeeded];
-        });
-    }
+    dispatch_source_set_event_handler(timer, ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+
+        [self attachToKeyWindowIfNeeded];
+        self.attachTicks++;
+
+        // 前 20 秒每 0.4 秒试一次（启动阶段），之后降到每 4 秒复查一次，
+        // 应付全屏播放、切换窗口这类会让 key window 被替换的场景。
+        if (self.attachTicks == 50) {
+            dispatch_source_set_timer(self.attachTimer,
+                                      dispatch_time(DISPATCH_TIME_NOW, 0),
+                                      (uint64_t)(4.0 * NSEC_PER_SEC),
+                                      (uint64_t)(1.0 * NSEC_PER_SEC));
+        }
+    });
+
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, 0),
+                              (uint64_t)(0.4 * NSEC_PER_SEC),
+                              (uint64_t)(0.1 * NSEC_PER_SEC));
+    dispatch_resume(timer);
 }
 
 - (void)windowOrAppStateChanged {
-    // 回到前台时重新发布一份配置快照：
-    // 用户可能在别的进程里改过 plist，或者刚在设置界面保存过。
-    YTPHookConfigPublish();
+    // 回到前台时重新发布一份配置快照：用户可能在别的进程里改过 plist，
+    // 或者刚在设置界面保存过。但读 NSUserDefaults 要等 cfprefsd 的 XPC 回复，
+    // 绝对不能放在主线程上（这三个通知在启动阶段会连着来好几次）。
+    static NSTimeInterval lastPublish = 0;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - lastPublish > 1.5) {
+        lastPublish = now;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            YTPHookConfigPublish();
+        });
+    }
+
     [self attachToKeyWindowIfNeeded];
 }
 
@@ -142,7 +194,10 @@ UIViewController *YTPTopViewController(void) {
     self.attachedWindow = window;
     gGestureAvailable   = YES;
 
-    YTPLogLine("ui: 手势已挂到 %s 的 key window", YTPCurrentBundleID().UTF8String ?: "?");
+    YTPLogLine("ui: 手势已挂到 %s 的窗口（class=%s level=%.0f）",
+               YTPCurrentBundleID().UTF8String ?: "?",
+               NSStringFromClass([window class]).UTF8String ?: "?",
+               (double)window.windowLevel);
 }
 
 - (void)detachGestures {
