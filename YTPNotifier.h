@@ -17,7 +17,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 插件已生效提醒。serverText 形如 "SOCKS5 192.168.3.9:7891"。任意线程可调。
+/// 代理可用提醒。serverText 就是提示正文，形如
+/// "已连接代理：socks5://192.168.3.9:7891，延迟 25 ms" —— 只放这一句，
+/// 不再拼 bundle id / 分层状态。任意线程可调。
 FOUNDATION_EXPORT void YTPNotifyTweakReady(NSString *serverText);
 
 /// 配置被关掉 / hook 没装上时的提示（不写通知中心，只弹 toast，且有冷却）

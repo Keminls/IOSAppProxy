@@ -3,6 +3,7 @@
 //
 
 #import "YTProxyConfig.h"
+#import "YTPLog.h"
 
 NSString *const YTPPrefsSuiteName = @"com.ytproxy.prefs";
 NSString *const YTPDefaultHost    = @"192.168.3.9";
@@ -38,7 +39,7 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         _blockQUIC          = NO;
         _videoRelay         = NO;
         _videoRelayAll      = NO;
-        _verboseLog         = NO;
+        _logLevel           = YTPLogLevelBasic;
         _launchNotice       = YES;
         _proxyType          = YTPProxyTypeSOCKS5;
         _hookScope          = YTP_SCOPE_ALL;
@@ -67,7 +68,17 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         // 缺省一律按「关」：老配置升级上来时，没写过的键不能悄悄变成开。
         _videoRelay    = dict[@"videoRelay"]    ? [dict[@"videoRelay"] boolValue]    : NO;
         _videoRelayAll = dict[@"videoRelayAll"] ? [dict[@"videoRelayAll"] boolValue] : NO;
-        _verboseLog    = dict[@"verboseLog"]    ? [dict[@"verboseLog"] boolValue]    : NO;
+        // 老版本只有 verboseLog 布尔值：开=2、关=1，别让升级后的用户
+        // 突然发现日志全被关掉（那之前它们是默认开着的）。
+        if (dict[@"logLevel"]) {
+            _logLevel = [dict[@"logLevel"] integerValue];
+        } else if (dict[@"verboseLog"]) {
+            _logLevel = [dict[@"verboseLog"] boolValue] ? YTPLogLevelFull : YTPLogLevelBasic;
+        } else {
+            _logLevel = YTPLogLevelBasic;
+        }
+        if (_logLevel < YTPLogLevelNone) _logLevel = YTPLogLevelNone;
+        if (_logLevel > YTPLogLevelFull) _logLevel = YTPLogLevelFull;
         _launchNotice  = dict[@"launchNotice"]  ? [dict[@"launchNotice"] boolValue]  : YES;
         if (dict[@"proxyType"])          _proxyType          = [dict[@"proxyType"] integerValue];
         if (_proxyType != YTPProxyTypeSOCKS5 && _proxyType != YTPProxyTypeHTTP) _proxyType = YTPProxyTypeSOCKS5;
@@ -87,7 +98,7 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
                   @"blockQUIC":          @(_blockQUIC),
                   @"videoRelay":         @(_videoRelay),
                   @"videoRelayAll":      @(_videoRelayAll),
-                  @"verboseLog":         @(_verboseLog),
+                  @"logLevel":           @(_logLevel),
                   @"launchNotice":       @(_launchNotice),
                   @"proxyType":          @(_proxyType),
                   @"hookScope":          @(_hookScope) };
@@ -109,7 +120,7 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         _blockQUIC          = NO;
         _videoRelay         = NO;
         _videoRelayAll      = NO;
-        _verboseLog         = NO;
+        _logLevel           = YTPLogLevelBasic;
         _launchNotice       = YES;
         _proxyType          = YTPProxyTypeSOCKS5;
         _hookScope          = YTP_SCOPE_ALL;

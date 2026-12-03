@@ -93,7 +93,8 @@ static void ytp_lp_log(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    YTPLogLine("lp: %s", line);
+    // 逐条连接的明细：只有「完整」档才落盘
+    YTPLogDebug("lp: %s", line);
 }
 
 /// 连续 4 次失败 → 60 秒内直接 fail-open，不再每条连接都等满 5 秒
@@ -969,7 +970,7 @@ int YTPLocalProxyEnsureListener(void) {
     gLpListenPort = (int)ntohs(got.sin_port);
     pthread_mutex_unlock(&gLpListenLock);
 
-    YTPLogLine("lp: 监听已启动 127.0.0.1:%d（系统代理将指向本端口，视频流量由此接管）",
+    YTPLogDebug("lp: 监听已启动 127.0.0.1:%d（系统代理将指向本端口，视频流量由此接管）",
                gLpListenPort);
     return gLpListenPort;
 }

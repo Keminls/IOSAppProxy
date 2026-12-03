@@ -33,16 +33,14 @@ static void YTPSessionApply(NSURLSessionConfiguration *config, const char *where
     if (!d) return;
     [config setConnectionProxyDictionary:d];
 
-    int n = __sync_fetch_and_add(&gSessionApplyCount, 1);
-    // 平时只记前 3 次（足够证明这一层在工作），详细日志打开才逐条记：
-    // 一屏刷新能调用上百次，每行都要 fflush，全部落盘会明显拖慢滚动。
-    if (YTPLogVerbose() || n < 3) {
-        YTPLogLine("session: %s 注入代理字典（第 %d 次，%s %s:%u）",
-                   where, n + 1,
-                   d[@"SOCKSEnable"] ? "socks5" : "http",
-                   [d[@"HTTPProxy"] ?: d[@"SOCKSProxy"] UTF8String] ?: "?",
-                   (unsigned int)[d[@"HTTPPort"] ?: d[@"SOCKSPort"] intValue]);
-    }
+    __sync_fetch_and_add(&gSessionApplyCount, 1);
+    // 只进「完整」档：一屏刷新能调用上百次，每行都要 fflush，
+    // 平时落盘会明显拖慢滚动。注入次数在设置界面能直接看到，无需靠日志。
+    YTPLogDebug("session: %s 注入代理字典（%s %s:%u）",
+                where,
+                d[@"SOCKSEnable"] ? "socks5" : "http",
+                [d[@"HTTPProxy"] ?: d[@"SOCKSProxy"] UTF8String] ?: "?",
+                (unsigned int)[d[@"HTTPPort"] ?: d[@"SOCKSPort"] intValue]);
 }
 
 #pragma mark - 代理字典

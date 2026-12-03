@@ -30,7 +30,7 @@ void YTPHookConfigPublish(void) {
     snap.blockQUIC = cfg.blockQUIC ? 1 : 0;
     snap.videoRelay = cfg.videoRelay ? 1 : 0;
     snap.videoRelayAll = cfg.videoRelayAll ? 1 : 0;
-    snap.verboseLog = cfg.verboseLog ? 1 : 0;
+    snap.logLevel  = (int)cfg.logLevel;
     snap.launchNotice = cfg.launchNotice ? 1 : 0;
     snap.scope     = (int)cfg.hookScope;
     snap.type      = (int)cfg.proxyType;
@@ -44,8 +44,8 @@ void YTPHookConfigPublish(void) {
     pthread_mutex_unlock(&gSnapshotLock);
 
     // 日志等级跟着配置走：每次 publish（启动 / 保存设置 / 回前台）都同步一次，
-    // 用户不必重启 App 才能让「详细日志」生效。
-    YTPLogSetVerbose(snap.verboseLog);
+    // 用户不必重启 App 就能切「无 / 基本 / 完整」。
+    YTPLogSetLevel((YTPLogLevel)snap.logLevel);
 }
 
 void YTPHookConfigSnapshot(ytp_hook_config *out) {

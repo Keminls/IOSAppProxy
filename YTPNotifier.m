@@ -17,6 +17,7 @@ static NSString *const kLastDisabledKey = @"ytp.notify.disabledAt";
 
 // 两次提醒之间的最小间隔：YouTube 在后台会被系统反复拉起，不限制会一直响
 static const NSTimeInterval kReadyGap    = 10 * 60;
+static const NSTimeInterval kReadyForegroundGap = 30;
 static const NSTimeInterval kDisabledGap = 10 * 60;
 
 static NSUserDefaults *ytp_notify_defaults(void) {
@@ -81,26 +82,30 @@ static void ytp_notify_post_system(NSString *title, NSString *body, NSString *id
 }
 
 void YTPNotifyTweakReady(NSString *serverText) {
-    if (serverText.length == 0) serverText = @"代理已生效";
+    if (serverText.length == 0) serverText = @"代理已连接";
 
-    if (!ytp_notify_allowed(kLastReadyKey, kReadyGap)) {
-        YTPLogLine("notify: 距上次提醒不足 10 分钟，跳过");
-        return;
-    }
-    ytp_notify_mark(kLastReadyKey);
-
-    YTPLogLine("notify: 插件已启用（%s）", serverText.UTF8String);
-
-    NSString *line1 = @"IOSAppProxy 已启用";
-    NSString *line2 = [NSString stringWithFormat:@"%@ · %@", YTPCurrentBundleID(), serverText];
-
+    // 只说一句：连到哪儿、多快。以前是「IOSAppProxy 已启用 / bundleID · SOCKS5 …」，
+    // 对用户来说前两截都是噪音 —— 注入进来本来就在那个 App 里，报 bundle id 做什么。
     dispatch_async(dispatch_get_main_queue(), ^{
         UIApplicationState state = [UIApplication sharedApplication].applicationState;
+
         if (state == UIApplicationStateActive) {
-            // 前台：屏幕提示最可靠，4 秒，看得清
-            YTPShowNotice([NSString stringWithFormat:@"✅ %@\n%@", line1, line2]);
+            // 前台：用户就在看，每次打开都给。只挡 30 秒内的重复
+            // （一次启动可能被触发两遍），不再用 10 分钟冷却 ——
+            // 那本来是给后台反复拉起用的，套在前台会让用户觉得「提示时有时无」。
+            if (!ytp_notify_allowed(kLastReadyKey, kReadyForegroundGap)) {
+                YTPLogLine("notify: 30 秒内已提示过，跳过");
+                return;
+            }
+            ytp_notify_mark(kLastReadyKey);
+            YTPLogLine("notify: %s", serverText.UTF8String);
+            YTPShowNotice(serverText);      // 屏幕提示，4 秒，看得清
         } else {
-            ytp_notify_post_system(line1, line2, @"iosappproxy.ready");
+            // 后台：YouTube 这类 App 会被系统反复拉起，这里必须保持长冷却
+            if (!ytp_notify_allowed(kLastReadyKey, kReadyGap)) return;
+            ytp_notify_mark(kLastReadyKey);
+            YTPLogLine("notify: %s（后台）", serverText.UTF8String);
+            ytp_notify_post_system(@"IOSAppProxy", serverText, @"iosappproxy.ready");
         }
     });
 }
@@ -113,5 +118,5 @@ void YTPNotifyTweakDisabled(NSString *reason) {
     YTPLogLine("notify: %s", text.UTF8String);
 
     // 关掉代理是用户自己的选择，不值得弹系统通知，屏幕上提一句就够
-    YTPShowToast([NSString stringWithFormat:@"IOSAppProxy：%@", text]);
+    YTPShowToast(text);
 }

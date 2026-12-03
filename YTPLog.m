@@ -26,6 +26,10 @@ static char            gBuf[YTP_BUF_SIZE] = {0};
 static size_t          gBufLen = 0;
 static pthread_mutex_t gLogLock = PTHREAD_MUTEX_INITIALIZER;
 
+// 默认「基本」：ctor 里在读到配置之前就可能落几行日志，那时等级还是这个值。
+// 如果默认「无」，这几十毫秒里的崩溃就永久没有记录可查了。
+static volatile int gLevel = YTPLogLevelBasic;
+
 #pragma mark - 内存缓冲
 
 // 调用前必须已持有锁
@@ -144,8 +148,12 @@ void YTPLogOpen(void) {
 
             char head[PATH_MAX + 64];
             snprintf(head, sizeof(head), "\n----- 新会话：写入 %s -----\n", gLogPath);
-            fputs(head, gLogFile);
-            ytp_buf_append_locked(head, strlen(head));
+            // 等级=「无」时不写这一行：用户要的是彻底安静，而且清空日志之后
+            // 文件里不该又冒出内容来。
+            if (gLevel > YTPLogLevelNone) {
+                fputs(head, gLogFile);
+                ytp_buf_append_locked(head, strlen(head));
+            }
 
             if (gAttempts[0]) {
                 char note[sizeof(gAttempts) + 32];
@@ -166,6 +174,8 @@ void YTPLogOpen(void) {
 #pragma mark - 写日志
 
 void YTPLogLine(const char *format, ...) {
+    if (!format || gLevel <= YTPLogLevelNone) return;
+
     char body[900] = {0};
 
     va_list ap;
@@ -200,7 +210,7 @@ void YTPLogLine(const char *format, ...) {
 }
 
 void YTPLogText(NSString *format, ...) {
-    if (!format.length) return;
+    if (!format.length || gLevel <= YTPLogLevelNone) return;
 
     // 这条路径可能在裸 pthread 上被调用（媒体转发线程），
     // 那里没有自动 autoreleasepool，必须自己兜一层。
@@ -216,24 +226,38 @@ void YTPLogText(NSString *format, ...) {
     }
 }
 
-#pragma mark - 详细日志
+#pragma mark - 等级
 
-static volatile int gVerbose = 0;
+void YTPLogSetLevel(YTPLogLevel level) {
+    int next = (int)level;
+    if (next < YTPLogLevelNone) next = YTPLogLevelNone;
+    if (next > YTPLogLevelFull) next = YTPLogLevelFull;
+    if (gLevel == next) return;
 
-void YTPLogSetVerbose(int on) {
-    int next = on ? 1 : 0;
-    if (gVerbose == next) return;
-    gVerbose = next;
-    YTPLogLine("log: 详细日志已%s（之后只%s请求级明细）",
-               next ? "打开" : "关闭", next ? "记录" : "保留骨架");
+    gLevel = next;
+
+    // 切到「无」的时候这一行本身也不写 —— 用户要的就是彻底安静。
+    if (next > YTPLogLevelNone) {
+        YTPLogLine("log: 等级=%s（%s）", YTPLogLevelName(level).UTF8String ?: "?",
+                   next == YTPLogLevelFull ? "含请求级明细" : "只有启动骨架与异常");
+    }
 }
 
-int YTPLogVerbose(void) {
-    return gVerbose;
+YTPLogLevel YTPLogCurrentLevel(void) {
+    return (YTPLogLevel)gLevel;
+}
+
+NSString *YTPLogLevelName(YTPLogLevel level) {
+    switch (level) {
+        case YTPLogLevelNone:  return @"无";
+        case YTPLogLevelFull:  return @"完整";
+        case YTPLogLevelBasic:
+        default:               return @"基本";
+    }
 }
 
 void YTPLogDebug(const char *format, ...) {
-    if (!gVerbose || !format) return;
+    if (gLevel < YTPLogLevelFull || !format) return;
 
     char body[900] = {0};
     va_list ap;
@@ -244,7 +268,7 @@ void YTPLogDebug(const char *format, ...) {
 }
 
 void YTPLogDebugText(NSString *format, ...) {
-    if (!gVerbose || !format.length) return;
+    if (gLevel < YTPLogLevelFull || !format.length) return;
 
     @autoreleasepool {
         va_list ap;
@@ -256,6 +280,10 @@ void YTPLogDebugText(NSString *format, ...) {
 }
 
 void YTPLogClear(void) {
+    // 等级=「无」时日志文件可能这次会话一次都没打开过，gLogPath 还是空的，
+    // 直接截断会什么也截不到（老内容还在）。先把路径定下来。
+    if (!gLogPath[0]) YTPLogOpen();
+
     pthread_mutex_lock(&gLogLock);
 
     if (gLogFile) {

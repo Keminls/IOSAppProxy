@@ -125,11 +125,11 @@ static void ytp_probe_report(const char *label, const char *host, uint16_t port,
     }
 
     if (r->fail == 0) {
-        YTPLogLine("probe: %s %s:%u 并发 %d 条全通，最小 %.0f / 平均 %.0f / 最大 %.0f ms",
+        YTPLogDebug("probe: %s %s:%u 并发 %d 条全通，最小 %.0f / 平均 %.0f / 最大 %.0f ms",
                    label, host, (unsigned int)port, r->ok,
                    r->minMs, r->sumMs / (double)r->ok, r->maxMs);
     } else {
-        YTPLogLine("probe: %s %s:%u 成功 %d 失败 %d，最小 %.0f / 最大 %.0f ms，首个失败原因=%s",
+        YTPLogDebug("probe: %s %s:%u 成功 %d 失败 %d，最小 %.0f / 最大 %.0f ms，首个失败原因=%s",
                    label, host, (unsigned int)port, r->ok, r->fail,
                    r->minMs, r->maxMs, r->firstErr[0] ? r->firstErr : "?");
     }
@@ -267,7 +267,7 @@ static void ytp_http_report(const char *label, const char *url, const ytp_http_r
                    label, url, r->err, r->totalMs);
         return;
     }
-    YTPLogLine("self: ✅ %s %s %d，总耗时 %.0f ms（DNS %.0f / 连接 %.0f / TLS %.0f / 首包 %.0f）proto=%s",
+    YTPLogDebug("self: ✅ %s %s %d，总耗时 %.0f ms（DNS %.0f / 连接 %.0f / TLS %.0f / 首包 %.0f）proto=%s",
                label, url, r->status, r->totalMs,
                r->dnsMs, r->connMs, r->tlsMs, r->ttfbMs, r->proto);
 
@@ -312,7 +312,7 @@ static NSString *ytp_exit_summary(const char *body) {
 ///
 /// 两个端点都是中性的连通性检查（generate_204，几十字节），不绑任何具体 App；
 /// 任意 App 走的都是同一条 CFNetwork 路径，所以这条结论对所有 App 都成立。
-static void ytp_quick_self_test(void) {
+static void ytp_quick_self_test(BOOL notify) {
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
     if (!cfg.ready || !cfg.enabled) return;
@@ -320,7 +320,7 @@ static void ytp_quick_self_test(void) {
     NSDictionary *d = YTPSessionProxyDictionaryIgnoringScope();
     if (!d) return;
 
-    YTPLogLine("self: 开始端到端自检（%s %s:%u，范围=%s）",
+    YTPLogDebug("self: 开始端到端自检（%s %s:%u，范围=%s）",
                cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
                cfg.host, (unsigned int)cfg.port,
                cfg.scope > YTP_SCOPE_OFF ? "参与注入" : "关闭（仅测试配置）");
@@ -334,7 +334,7 @@ static void ytp_quick_self_test(void) {
 
     ytp_http_get(@"https://www.cloudflare.com/cdn-cgi/trace", d, 12.0, &trace);
     if (trace.ok) {
-        YTPLogLine("self: 出口信息 %s（%.0f ms）",
+        YTPLogDebug("self: 出口信息 %s（%.0f ms）",
                    ytp_exit_summary(trace.body).UTF8String, trace.totalMs);
     }
 
@@ -352,7 +352,11 @@ static void ytp_quick_self_test(void) {
                base.err];
     }
 
-    YTPLogLine("self: 结论 %s", msg.UTF8String);
+    YTPLogDebug("self: 结论 %s", msg.UTF8String);
+
+    // 自动跑的那一次不弹提示：启动时已经有一条「已连接代理：…」了，
+    // 再来一条「代理可用 · 出口 …」就是重复打扰。手动点自检才需要结果反馈。
+    if (!notify) return;
 
     dispatch_async(dispatch_get_main_queue(), ^{
         YTPShowNotice(msg);
@@ -376,7 +380,7 @@ void YTPProbeFetchExitInfo(void (^completion)(NSString *summary)) {
                 text = [NSString stringWithFormat:@"测速失败：%s", r.err];
             }
 
-            YTPLogLine("speed: %s", text.UTF8String);
+            YTPLogDebug("speed: %s", text.UTF8String);
             if (completion) {
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(text); });
             }
@@ -387,7 +391,7 @@ void YTPProbeFetchExitInfo(void (^completion)(NSString *summary)) {
 void YTPProbeSelfTestNow(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
-            ytp_quick_self_test();
+            ytp_quick_self_test(YES);
         }
     });
 }
@@ -395,7 +399,7 @@ void YTPProbeSelfTestNow(void) {
 #pragma mark - 心跳
 
 static void ytp_probe_heartbeat(void) {
-    YTPLogLine("stat: 注入=%d 读字典=%d connect命中=%d gai命中=%d 隧道累计=%d "
+    YTPLogDebug("stat: 注入=%d 读字典=%d connect命中=%d gai命中=%d 隧道累计=%d "
                "sysproxy命中=%d 监听端口=%d 回退上游=%d "
                "媒体入口=%d 改写=%d 收请求=%d 成功=%d 失败=%d 清单=%d",
                YTPSessionProxyInjectCount(),
@@ -425,7 +429,7 @@ static void ytp_probe_step(int step);
 
 static void ytp_probe_schedule_next(int step) {
     if (step + 1 >= YTP_PROBE_STEPS) {
-        YTPLogLine("probe: 自检结束（共 %d 轮）", step + 1);
+        YTPLogDebug("probe: 自检结束（共 %d 轮）", step + 1);
         return;
     }
     double now  = kYTPProbeTimes[step];
@@ -443,7 +447,7 @@ static void ytp_probe_step(int step) {
     if (!cfg.ready || !cfg.enabled || cfg.scope <= YTP_SCOPE_OFF ||
         cfg.host[0] == '\0' || cfg.port == 0) {
         if (step == 0) {
-            YTPLogLine("probe: 代理未启用或范围=关闭，自检不启动");
+            YTPLogDebug("probe: 代理未启用或范围=关闭，自检不启动");
         }
         return;
     }
@@ -461,11 +465,11 @@ static void ytp_probe_step(int step) {
 
         if (lp > 0 && !sSaidOk) {
             sSaidOk = 1;
-            YTPLogLine("sysproxy: ✅ 监听端口已收到 %d 条连接 —— 系统代理层被采纳，"
+            YTPLogDebug("sysproxy: ✅ 监听端口已收到 %d 条连接 —— 系统代理层被采纳，"
                        "视频流量确实从这里走", lp);
         } else if (step >= 2 && lp == 0 && !sSaidNo) {
             sSaidNo = 1;
-            YTPLogLine("sysproxy: ⚠️ 系统代理被查询 %d 次，但监听端口 0 连接 —— "
+            YTPLogDebug("sysproxy: ⚠️ 系统代理被查询 %d 次，但监听端口 0 连接 —— "
                        "本 App 没有采纳我们给的系统代理（很多 App 如此，"
                        "视频走的是 AVURLAsset 转发层，不受影响）", q);
         }
@@ -476,10 +480,10 @@ static void ytp_probe_step(int step) {
     if (step == 1) {
         int hits = YTPConnectHitCount();
         if (hits == 0) {
-            YTPLogLine("stat: connect 命中 0 次 —— 本进程流量不走 connect hook，代理靠会话层\n"
+            YTPLogDebug("stat: connect 命中 0 次 —— 本进程流量不走 connect hook，代理靠会话层\n"
                        "      字典生效（很多 App 都这样，不是故障）");
         } else {
-            YTPLogLine("stat: connect 命中 %d 次，低层 hook 参与了转发", hits);
+            YTPLogDebug("stat: connect 命中 %d 次，低层 hook 参与了转发", hits);
         }
 
         // 视频转发按「哪一级先变 0」判读，不用把整份日志读完：
@@ -489,16 +493,16 @@ static void ytp_probe_step(int step) {
         int rewrite = YTPMediaRelayRewriteCount();
         int serve   = YTPMediaRelayServeCount();
         if (entry == 0) {
-            YTPLogLine("stat: 视频转发 · AVURLAsset 入口 0 次 —— 还没播放过视频，"
+            YTPLogDebug("stat: 视频转发 · AVURLAsset 入口 0 次 —— 还没播放过视频，"
                        "或媒体加载不在本进程");
         } else if (rewrite == 0) {
-            YTPLogLine("stat: 视频转发 · 入口 %d 次但改写 0 —— 地址没被判定成媒体"
+            YTPLogDebug("stat: 视频转发 · 入口 %d 次但改写 0 —— 地址没被判定成媒体"
                        "（可试「全量改写视频地址」）", entry);
         } else if (serve == 0) {
-            YTPLogLine("stat: 视频转发 · 改写 %d 次但本地服务 0 请求 —— 播放器没来取，"
+            YTPLogDebug("stat: 视频转发 · 改写 %d 次但本地服务 0 请求 —— 播放器没来取，"
                        "多为 ATS 拦了 http://127.0.0.1（看 video: 行）", rewrite);
         } else {
-            YTPLogLine("stat: 视频转发 · 改写 %d · 收请求 %d · 成功 %d · 失败 %d",
+            YTPLogDebug("stat: 视频转发 · 改写 %d · 收请求 %d · 成功 %d · 失败 %d",
                        rewrite, serve, YTPMediaRelayOKCount(), YTPMediaRelayFailCount());
         }
     }
@@ -535,7 +539,7 @@ void YTPProbeStart(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             @autoreleasepool {
-                ytp_quick_self_test();
+                ytp_quick_self_test(NO);
             }
         });
 

@@ -608,7 +608,7 @@ static NSURLSession *ytp_mr_session(void) {
     NSURLSession *session = gSession;
     pthread_mutex_unlock(&gSessionLock);
 
-    YTPLogText(@"video: 取流会话已建立（代理 %@）",
+    YTPLogDebugText(@"video: 取流会话已建立（代理 %@）",
                proxy[@"SOCKSProxy"] ?: proxy[@"HTTPSProxy"] ?: @"?");
     return session;
 }
@@ -986,7 +986,7 @@ static BOOL ytp_mr_ensure_started(void) {
     pthread_detach(thread);
     pthread_mutex_unlock(&gLock);
 
-    YTPLogLine("video: 本地媒体服务已启动 127.0.0.1:%u（字节经带代理的 NSURLSession 转发）",
+    YTPLogDebug("video: 本地媒体服务已启动 127.0.0.1:%u（字节经带代理的 NSURLSession 转发）",
                (unsigned)gPort);
     return YES;
 }
@@ -1213,7 +1213,7 @@ static void ytp_mr_install_attempt(int attempt) {
                                     (IMP)ytp_mr_asset_with_url, &gOrigAssetWithURL, YES);
             BOOL b = ytp_mr_swizzle(urlAsset, @selector(initWithURL:options:),
                                     (IMP)ytp_mr_asset_init, &gOrigAssetInit, NO);
-            YTPLogLine("video: 视频转发已安装（类方法=%d init=%d），命中媒体地址时改写为本地服务",
+            YTPLogDebug("video: 视频转发已安装（类方法=%d init=%d），命中媒体地址时改写为本地服务",
                        a ? 1 : 0, b ? 1 : 0);
         } @catch (NSException *exception) {
             YTPLogLine("video: 安装失败 %s", exception.reason.UTF8String ?: "?");

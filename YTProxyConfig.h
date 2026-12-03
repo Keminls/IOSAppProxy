@@ -33,9 +33,10 @@ FOUNDATION_EXPORT const uint16_t YTPDefaultPort;
 /// 给「地址完全看不出是媒体」的 App 用；有闪退史时先关它。
 @property (nonatomic, assign) BOOL videoRelayAll;
 
-/// 详细日志：打开才逐条记录请求级事件（本地服务、转发、注入、扫描明细）。
-/// 关掉时只留启动、分层状态、心跳这类骨架日志 —— 写日志本身有成本。
-@property (nonatomic, assign) BOOL verboseLog;
+/// 日志等级：0 无 / 1 基本 / 2 完整（见 YTPLogLevel）。
+/// 「基本」只写启动骨架和异常；「完整」才逐条记录请求级事件。
+/// 写日志每行都 fflush，刷列表时几百行确实会拖慢 App。
+@property (nonatomic, assign) NSInteger logLevel;
 
 /// 启动时发一条「插件已启用」通知。
 @property (nonatomic, assign) BOOL launchNotice;

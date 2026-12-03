@@ -96,7 +96,6 @@ static const uint16_t kYTPTestTargetPort   = 443;
 @property (nonatomic, strong) UISwitch *videoSwitch;
 @property (nonatomic, strong) UISwitch *videoAllSwitch;
 @property (nonatomic, strong) UISwitch *noticeSwitch;
-@property (nonatomic, strong) UISwitch *verboseSwitch;
 
 @property (nonatomic, strong) YTPFieldCell *hostCell;
 @property (nonatomic, strong) YTPFieldCell *portCell;
@@ -109,7 +108,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
 - (void)videoAllSwitchChanged:(UISwitch *)sender;
 - (void)noticeSwitchChanged:(UISwitch *)sender;
-- (void)verboseSwitchChanged:(UISwitch *)sender;
+- (void)logLevelTapped;
 - (void)clearLogTapped;
 
 @end
@@ -206,11 +205,6 @@ static const uint16_t kYTPTestTargetPort   = 443;
                           action:@selector(noticeSwitchChanged:)
                 forControlEvents:UIControlEventValueChanged];
 
-    self.verboseSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
-    [self.verboseSwitch addTarget:self
-                           action:@selector(verboseSwitchChanged:)
-                 forControlEvents:UIControlEventValueChanged];
-
     self.hostCell = [[YTPFieldCell alloc] initWithName:@"服务器" placeholder:@"IP 或域名，如 192.168.3.9"];
     self.hostCell.field.keyboardType = UIKeyboardTypeURL;
     self.hostCell.field.delegate = self;
@@ -252,7 +246,6 @@ static const uint16_t kYTPTestTargetPort   = 443;
     self.videoSwitch.on = cfg.videoRelay;
     self.videoAllSwitch.on = cfg.videoRelayAll;
     self.noticeSwitch.on = cfg.launchNotice;
-    self.verboseSwitch.on = cfg.verboseLog;
     [self.tableView reloadData];
 }
 
@@ -316,13 +309,47 @@ static const uint16_t kYTPTestTargetPort   = 443;
     YTPShowToast(sender.isOn ? @"启动时会提示一次" : @"启动时不再提示");
 }
 
-- (void)verboseSwitchChanged:(UISwitch *)sender {
+- (void)logLevelTapped {
     YTProxyConfig *cfg = [YTProxyConfig shared];
-    cfg.verboseLog = sender.isOn;
-    [cfg save];
-    YTPHookConfigPublish();      // publish 里会同步日志等级
-    YTPShowToast(sender.isOn ? @"详细日志已开（每条请求都记，会稍慢）"
-                             : @"详细日志已关（只留骨架日志）");
+    NSInteger current = cfg.logLevel;
+
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"日志等级"
+                                            message:@"每写一行都会立刻落盘，量大了会拖慢 App。\n"
+                                                    @"「无」：一行不写；「基本」：只记启动骨架和失败；"
+                                                    @"「完整」：连每条转发、镜像扫描、自检都记。"
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+
+    NSArray<NSString *> *names  = @[ @"无（完全静默）",
+                                     @"基本（推荐：只记骨架与异常）",
+                                     @"完整（排查用，较慢）" ];
+    NSArray<NSNumber *> *values = @[ @(YTPLogLevelNone), @(YTPLogLevelBasic), @(YTPLogLevelFull) ];
+
+    __weak typeof(self) weakSelf = self;
+    for (NSUInteger i = 0; i < names.count; i++) {
+        NSInteger value = values[i].integerValue;
+        NSString *title = names[i];
+        if (value == current) title = [title stringByAppendingString:@"  ✓"];
+
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            YTProxyConfig *c = [YTProxyConfig shared];
+            c.logLevel = value;
+            [c save];
+            YTPHookConfigPublish();      // publish 里会同步等级，立刻生效
+            [weakSelf.tableView reloadData];
+            YTPShowToast([NSString stringWithFormat:@"日志：%@",
+                          YTPLogLevelName((YTPLogLevel)value)]);
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)saveTapped {
@@ -350,7 +377,6 @@ static const uint16_t kYTPTestTargetPort   = 443;
     cfg.videoRelay = self.videoSwitch.isOn;
     cfg.videoRelayAll = self.videoAllSwitch.isOn;
     cfg.launchNotice = self.noticeSwitch.isOn;
-    cfg.verboseLog = self.verboseSwitch.isOn;
     [cfg save];
     YTPHookConfigPublish();
 
@@ -522,7 +548,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         [UIAlertController alertControllerWithTitle:@"恢复默认设置"
                                             message:[NSString stringWithFormat:
                                                      @"会把本 App 的配置还原成 %@:%u，"
-                                                     @"代理 / QUIC / 视频转发 / 详细日志全部关闭，"
+                                                     @"代理 / QUIC / 视频转发全部关闭，"
                                                      @"Hook 范围回到「全部镜像」",
                                                      YTPDefaultHost, (unsigned int)YTPDefaultPort]
                                      preferredStyle:UIAlertControllerStyleActionSheet];
@@ -657,9 +683,14 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
     if (indexPath.section == YTPSectionDiagnose) {
         if (indexPath.row == 0) {
-            return [self switchCellWithTitle:@"详细日志"
-                                      detail:@"记录每条请求；关掉更快，只留骨架"
-                                      toggle:self.verboseSwitch];
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
+                                                           reuseIdentifier:nil];
+            cell.textLabel.font = [UIFont systemFontOfSize:16];
+            cell.textLabel.text = @"日志等级";
+            cell.detailTextLabel.text = YTPLogLevelName((YTPLogLevel)[YTProxyConfig shared].logLevel);
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
         }
 
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
@@ -717,7 +748,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == YTPSectionSwitch) return 64.0;
     if (indexPath.section == YTPSectionAdvanced) return indexPath.row == 4 ? 52.0 : 64.0;
-    if (indexPath.section == YTPSectionDiagnose) return indexPath.row == 0 ? 64.0 : 52.0;
+    if (indexPath.section == YTPSectionDiagnose) return 52.0;
     return 52.0;
 }
 
@@ -742,6 +773,10 @@ static const uint16_t kYTPTestTargetPort   = 443;
     }
 
     if (indexPath.section == YTPSectionDiagnose) {
+        if (indexPath.row == 0) {
+            [self logLevelTapped];
+            return;
+        }
         if (indexPath.row == 1) {
             [self testTapped];
         } else if (indexPath.row == 2) {
@@ -822,7 +857,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         case YTPSectionDiagnose:
             return self.testResult ?: [NSString stringWithFormat:
                     @"测速会先量到代理的握手，再用真实 HTTPS 取一条出口信息（经 %@:%u）。\n"
-                    @"详细日志会逐条记录请求，排查时开、平时关，关掉更流畅。",
+                    @"日志「基本」只写启动骨架和异常；排查时切到「完整」，平时用「基本」最流畅。",
                     kYTPTestTargetHost, (unsigned int)kYTPTestTargetPort];
         default:
             return nil;
@@ -916,6 +951,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         @"Hook 范围：%@\n"
         @"代理协议：%@\n"
         @"代理开关：%@\n"
+        @"日志等级：%@\n"
         @"日志文件：%@\n"
         @"写失败的路径：\n%@\n"
         @"\n—— 日志 ——\n%@",
@@ -924,9 +960,13 @@ static const uint16_t kYTPTestTargetPort   = 443;
         YTPHookScopeName([YTProxyConfig shared].hookScope),
         [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
         [YTProxyConfig shared].enabled ? @"开" : @"关",
+        YTPLogLevelName((YTPLogLevel)[YTProxyConfig shared].logLevel),
         YTPLogFilePath() ?: @"（一个都没写成功，下面是内存缓冲）",
         YTPLogPathAttempts(),
-        YTPLogTail(64 * 1024)];
+        [YTProxyConfig shared].logLevel == YTPLogLevelNone
+            // 等级=无 时下面这段很可能是上次会话留下的内容，别让用户以为现在还在记
+            ? @"（当前等级为「无」，不写新日志；下面是历史内容，切到「基本」或「完整」后才会继续追加）"
+            : YTPLogTail(64 * 1024)];
     return text;
 }
 
