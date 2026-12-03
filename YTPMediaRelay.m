@@ -1279,7 +1279,7 @@ NSURL *YTPMediaRelayWrapURL(NSURL *origin) {
     // 截断的 URL 去请求。
     if (token.length > 3000) {
         if (__sync_fetch_and_sub(&gRewriteLogLeft, 1) > 0) {
-            YTPLogDebug(@"video: 地址过长（%lu 字符），跳过改写 %s",
+            YTPLogDebug("video: 地址过长（%lu 字符），跳过改写 %s",
                        (unsigned long)token.length, origin.host.UTF8String ?: "?");
         }
         return nil;
