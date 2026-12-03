@@ -25,6 +25,10 @@ FOUNDATION_EXPORT const uint16_t YTPDefaultPort;
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) BOOL blockQUIC;
 
+/// 视频转发：把 AVFoundation 的媒体地址改写到本机端口，由插件带代理转发。
+/// 只影响视频（m3u8 / 分片 / mp4 与已知媒体 CDN），接口和图片不受影响。
+@property (nonatomic, assign) BOOL videoRelay;
+
 /// 代理协议：YTPProxyTypeSOCKS5 / YTPProxyTypeHTTP
 @property (nonatomic, assign) NSInteger proxyType;
 

@@ -27,6 +27,7 @@ void YTPHookConfigPublish(void) {
     snap.ready     = 1;
     snap.enabled   = cfg.enabled ? 1 : 0;
     snap.blockQUIC = cfg.blockQUIC ? 1 : 0;
+    snap.videoRelay = cfg.videoRelay ? 1 : 0;
     snap.scope     = (int)cfg.hookScope;
     snap.type      = (int)cfg.proxyType;
     snap.port      = cfg.port;

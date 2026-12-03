@@ -11,6 +11,7 @@
 #import "YTPHookConfig.h"
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
+#import "YTPMediaRelay.h"
 #import "YTPProbe.h"
 #import "YTPRuntime.h"
 #import "YTPSessionProxy.h"
@@ -91,6 +92,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
 @property (nonatomic, strong) UISwitch *enabledSwitch;
 @property (nonatomic, strong) UISwitch *quicSwitch;
+@property (nonatomic, strong) UISwitch *videoSwitch;
 
 @property (nonatomic, strong) YTPFieldCell *hostCell;
 @property (nonatomic, strong) YTPFieldCell *portCell;
@@ -180,6 +182,11 @@ static const uint16_t kYTPTestTargetPort   = 443;
                         action:@selector(quicSwitchChanged:)
               forControlEvents:UIControlEventValueChanged];
 
+    self.videoSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.videoSwitch addTarget:self
+                         action:@selector(videoSwitchChanged:)
+               forControlEvents:UIControlEventValueChanged];
+
     self.hostCell = [[YTPFieldCell alloc] initWithName:@"服务器" placeholder:@"IP 或域名，如 192.168.3.9"];
     self.hostCell.field.keyboardType = UIKeyboardTypeURL;
     self.hostCell.field.delegate = self;
@@ -218,6 +225,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     self.passCell.field.text = cfg.password;
     self.enabledSwitch.on = cfg.enabled;
     self.quicSwitch.on = cfg.blockQUIC;
+    self.videoSwitch.on = cfg.videoRelay;
     [self.tableView reloadData];
 }
 
@@ -253,6 +261,16 @@ static const uint16_t kYTPTestTargetPort   = 443;
     YTPShowToast(sender.isOn ? @"已开启 QUIC 阻断" : @"已放行 QUIC（UDP 会直连）");
 }
 
+- (void)videoSwitchChanged:(UISwitch *)sender {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    cfg.videoRelay = sender.isOn;
+    [cfg save];
+    YTPHookConfigPublish();
+    // 改写发生在 asset 创建时、每次都重读配置，所以这一项不需要重启。
+    YTPShowToast(sender.isOn ? @"视频转发已开（下一条视频即时生效）" : @"视频转发已关（视频会直连）");
+    [self.tableView reloadData];
+}
+
 - (void)saveTapped {
     [self.view endEditing:YES];
 
@@ -275,6 +293,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     cfg.password = self.passCell.field.text ?: @"";
     cfg.enabled  = self.enabledSwitch.isOn;
     cfg.blockQUIC = self.quicSwitch.isOn;
+    cfg.videoRelay = self.videoSwitch.isOn;
     [cfg save];
     YTPHookConfigPublish();
 
@@ -467,7 +486,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     switch (section) {
         case YTPSectionSwitch:   return 1;
         case YTPSectionServer:   return 5;
-        case YTPSectionAdvanced: return 2;
+        case YTPSectionAdvanced: return 3;
         case YTPSectionDiagnose: return 4;
         default:                 return 0;
     }
@@ -518,6 +537,12 @@ static const uint16_t kYTPTestTargetPort   = 443;
             return [self switchCellWithTitle:@"阻断 QUIC"
                                       detail:@"拒掉 UDP 443，逼 App 回落 TCP"
                                       toggle:self.quicSwitch];
+        }
+
+        if (indexPath.row == 1) {
+            return [self switchCellWithTitle:@"视频转发"
+                                      detail:@"视频地址改走本机端口，由插件经代理取流"
+                                      toggle:self.videoSwitch];
         }
 
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
@@ -584,7 +609,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
 #pragma mark - UITableViewDelegate
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == YTPSectionSwitch || indexPath.section == YTPSectionAdvanced) return 64.0;
+    if (indexPath.section == YTPSectionSwitch) return 64.0;
+    if (indexPath.section == YTPSectionAdvanced) return indexPath.row == 2 ? 52.0 : 64.0;
     return 52.0;
 }
 
@@ -603,7 +629,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         return;
     }
 
-    if (indexPath.section == YTPSectionAdvanced && indexPath.row == 1) {
+    if (indexPath.section == YTPSectionAdvanced && indexPath.row == 2) {
         [self scopeTapped];
         return;
     }
@@ -637,13 +663,18 @@ static const uint16_t kYTPTestTargetPort   = 443;
             // 隧道层管 Cronet / AVPlayer 的视频 CONNECT。分别显示，
             // 用户能一眼看出是哪一层没生效。
             NSString *layers = [NSString stringWithFormat:
-                @"\n会话层（首页/列表）：%@\n隧道层（视频 CONNECT）：%@\n系统代理层：%@\nconnect 命中：%d 次%@",
+                @"\n会话层（首页/列表）：%@\n隧道层（低级 CONNECT）：%@\n视频转发（AVFoundation）：%@\n系统代理层：%@\nconnect 命中：%d 次%@",
                 (YTPSessionProxyInstalled() && [YTProxyConfig shared].enabled
                  && [YTProxyConfig shared].hookScope > YTP_SCOPE_OFF)
                     ? [NSString stringWithFormat:@"已启用（注入 %d 次 · 读字典 %d 次）",
                        YTPSessionProxyInjectCount(), YTPSessionProxyGetterReads()]
                     : @"未启用",
                 dead ? @"未挂载" : [NSString stringWithFormat:@"已挂载（%@）", summary],
+                ![YTProxyConfig shared].videoRelay
+                    ? @"已关闭"
+                    : (![YTProxyConfig shared].enabled
+                        ? @"代理未启用，暂不生效"
+                        : YTPMediaRelayStatusLine()),
                 (YTPLocalProxyListenerPort() > 0)
                     ? [NSString stringWithFormat:@"127.0.0.1:%d（被查询 %d 次 · 收到 %d 条）",
                        YTPLocalProxyListenerPort(), YTPSystemProxyHitCount(),
@@ -661,9 +692,23 @@ static const uint16_t kYTPTestTargetPort   = 443;
         case YTPSectionServer:
             return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。\n⚠️ 保存后需要重启 App 才生效：NSURLSession 的代理字典在 session 建立时就固定下来了，已存在的长连接不会切换。",
                     [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP（CONNECT 隧道）" : @"SOCKS5"];
-        case YTPSectionAdvanced:
-            return [NSString stringWithFormat:@"YouTube / Google 系 App 默认走 HTTP/3（UDP 443），不阻断会绕过代理直连。\nHook 范围：%@ —— 关掉之后代理一定不生效，只保留设置界面。",
-                    YTPHookScopeName([YTProxyConfig shared].hookScope)];
+        case YTPSectionAdvanced: {
+            NSString *video;
+            if (![YTProxyConfig shared].videoRelay) {
+                video = @"视频转发：已关闭 —— 视频会直连，国内网络下通常播不出来。";
+            } else if (![YTProxyConfig shared].enabled) {
+                video = @"视频转发：等代理启用后才生效。";
+            } else {
+                video = [NSString stringWithFormat:@"视频转发：%@", YTPMediaRelayStatusLine()];
+            }
+            return [NSString stringWithFormat:
+                    @"YouTube / Google 系 App 默认走 HTTP/3（UDP 443），不阻断会绕过代理直连。\n"
+                    @"%@\n"
+                    @"视频转发只改写白名单里的媒体地址（*.twimg.com、googlevideo、m3u8/mp4/ts），"
+                    @"接口与图片不受影响；关掉它不影响帖子浏览。\n"
+                    @"Hook 范围：%@ —— 关掉之后代理一定不生效，只保留设置界面。",
+                    video, YTPHookScopeName([YTProxyConfig shared].hookScope)];
+        }
         case YTPSectionDiagnose:
             return self.testResult ?: [NSString stringWithFormat:@"点「测试代理连通性」验证配置（经代理访问 %@:%u）。",
                                        kYTPTestTargetHost, (unsigned int)kYTPTestTargetPort];

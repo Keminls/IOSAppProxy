@@ -12,6 +12,11 @@
 | `YTProxyConfig.h/.m` | 配置模型（协议 / 开关 / 服务器 / Hook 范围），读写每个 App 自己的 `com.ytproxy.prefs` |
 | `YTPHookConfig.h/.m` | 给 hook 用的**纯 C 配置快照**。hook 里绝不碰 ObjC / NSUserDefaults |
 | `YTPTunnel.h/.m` | SOCKS5 握手、IP→域名表、内网判断、连通性测试（hook 和界面共用） |
+| `YTPSessionProxy.h/.m` | **会话层**：swizzle `NSURLSessionConfiguration` 的工厂方法与 `connectionProxyDictionary`，把代理字典塞进去。帖子 / 接口 / 图片全靠这一层 |
+| `YTPMediaRelay.h/.m` | **视频转发**：改写 `AVURLAsset` 的媒体地址到 `127.0.0.1`，字节由带代理的 `NSURLSession` 取回再转给播放器（含 m3u8 清单与分片改写、Range 处理） |
+| `YTPLocalProxy.h/.m` | 本机端口接管（v1.7 起）+ 系统代理指向自己的监听（v1.8.1 起，**已证伪**，只留作诊断） |
+| `YTPProbe.h/.m` | 后台自检：计数器心跳、并发隧道探测、真实 HTTPS 端到端自检 |
+| `YTPNotifier.h/.m` | 启用 / 停用时的本地通知 |
 | `YTPGestureController.h/.m` | 双指长按手势、设置界面弹出、toast |
 | `YTProxySettingsViewController.h/.m` | 设置界面：开关 / 服务器 / 高级 / 诊断 |
 | `YTPLog.h/.m` | 启动检查点日志，写 `<App 沙盒>/Library/Caches/IOSAppProxy.log`（路径会多级回退），闪退后靠它定位 |
@@ -121,6 +126,50 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 v1.5.0 起对外名字统一成 **IOSAppProxy**：`Makefile` 的 `TWEAK_NAME`、deb 的 `Package` / `Name`、过滤 plist（`IOSAppProxy.plist`）、CI 产物（`IOSAppProxy-*.dylib`）、日志文件名（`IOSAppProxy.log`）。
 
 源码文件名仍是 `YTP*` 前缀（`Tweak.xm`、`YTProxyConfig.m`、`YTPTunnel.m` …），这是内部符号，不影响任何使用。想整体改名再改 `Makefile` 的 `TWEAK_NAME` 和 `control` 就行。
+
+## 视频为什么播不了，以及 1.9.0 怎么修的
+
+现象：帖子、图片、接口全正常，代理日志里 `api.x.com`、`pbs.twimg.com` 都是几百毫秒的 200，**只有视频一直转圈**。
+
+原因：`connectionProxyDictionary` 只作用于 `NSURLSession`。视频是 **AVFoundation** 加载的 —— `AVPlayer` / `AVURLAsset` 用自己的网络栈取 m3u8 与分片，完全不看那个字典。于是同一份配置下「接口走代理、视频直连」，直连在国内必然失败。这跟代理协议（SOCKS5 / HTTP）、跟要不要开低层 `connect` 重定向都无关。
+
+1.8.2 加了一版**只观察不改行为**的探针，`IOSAppProxy-19.log` 给出了硬证据：
+
+```
+media: AVURLAsset(类方法) → https://video.twimg.com/amplify_video/.../pl/xxx.m3u8
+```
+
+一轮浏览出现 20 次，全部在 X 自己的进程里。同时那份日志也把另一条路彻底否掉了：把 `CFNetworkCopySystemProxySettings` 的返回值改成自己的监听端口，被查询 14 次、**一条连接都没进来**（`隧道累计=0`），说明它不是 CFNetwork 做代理决策的入口。
+
+1.9.0 的做法（与隔壁 PerAppProxy 的 dev.24/25 同一思路）：
+
+1. 本进程内监听 `127.0.0.1` 的随机端口，把媒体地址改写成 `http://127.0.0.1:<端口>/v/<原始地址的 base64url>`；
+2. 播放器用普通 HTTP 取流，插件用**带代理字典的 `NSURLSession`** 把字节拉回来再转发；
+3. m3u8 里的分片、`#EXT-X-KEY`、`#EXT-X-MAP` 的 URI 一并改写，整条链路都在代理里；
+4. `Range` 透传；上游忽略 `Range` 回 200 时自己切片，不然一个长视频就能把堆撑爆。
+
+为什么**不用** `AVAssetResourceLoader`：隔壁在 dev.22 / dev.23 试过两次都失败（dev.22 改写 34 次、回填 0 次；dev.23 改写 57、接管 57、取数 0），结论是这个 App 根本不用我们改写过的那个 asset 实例去加载媒体，任何「自定义 scheme + resource loader」的方案都不会生效。本地 HTTP 服务不依赖这一点。
+
+几条必须守住的细节（都是踩过的坑）：
+
+- **只改视频**：白名单限定 `video.twimg.com` / `*.twimg.com` / `googlevideo.com` / `fbcdn.net` 等媒体 CDN 与 `.m3u8/.mp4/.m4s/.ts` 等后缀。早期改写进程内**所有** `AVURLAsset`，App 里任何检查 `asset.URL` 的代码都会拿到意料之外的地址 —— 这是「开了这个开关就闪退」的直接原因。
+- **不 hook `AVPlayerItem` / `AVPlayer`**：它们对功能没有贡献（改写发生在 asset 创建时），却插在播放器最热的初始化路径上，还会去碰 App 自己的 `AVAsset` 子类；Swift 的 `precondition`/`fatalError` 抛 `SIGTRAP/SIGILL`，`@try` 抓不到。
+- **`SO_NOSIGPIPE`**：播放器 seek / 切码率会直接断掉正在取的分片连接，我们这边还在 `send`，没有这个选项就会被 `SIGPIPE` 打死（表现是「播一会儿闪退」）。用 `SO_NOSIGPIPE` 而不是 `signal(SIGPIPE, SIG_IGN)`，后者会改掉宿主 App 的进程级行为。
+- **并发 8 + 排队**：每连接一个线程，超上限在 accept 侧等信号量（内核 backlog 接住），而不是回 503 —— 回 503 会让播放器把分片当失败。
+- **一个连接一个请求就关**：keep-alive 会让线程停在 `recv()`，播放一个视频开好几条连接，很快打满上限。
+- **失败回退原地址**：改写环节任何异常都退回原始 URL，宁可这条视频不走代理，也不让 asset 初始化失败。
+
+怎么确认它在工作：设置界面「高级 → 视频转发」下面有几行读数，判读顺序是「哪一级先变成 0」：
+
+| 读数 | 含义 | 下一步 |
+|---|---|---|
+| 入口 0 | 还没播放过，或媒体加载不在本进程 | 播一个视频再看 |
+| 入口 >0，改写 0 | 域名 / 后缀不在白名单 | 看 `video:` 行，把域名补进 `ytp_mr_host_is_media` |
+| 改写 >0，收请求 0 | 地址改了但本地服务没收到 | 多为 ATS 拦了明文 loopback（找 `-1022`） |
+| 收请求 >0，成功 0 | 收到请求但上游取流全失败 | 看「最后一次失败」：403 / 超时 / 代理不通 |
+| 成功 >0 | 转发链路全通 | 画面仍不出则不是网络问题 |
+
+已知边界：直播与 DRM 流（`#EXT-X-KEY:URI="skd://..."`）不走这条路；宿主 App 若禁止明文 `http://127.0.0.1`，功能会停在「改写 >0、收请求 0」，此时关掉开关即可，帖子浏览不受影响。
 
 ## 实现要点
 
@@ -234,6 +283,24 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 连不上按这个顺序查：手机能否直连代理（`nc -vz 192.168.3.9 7891`）→ 代理是否允许局域网接入（Clash 系注意"允许局域网连接"开关）→ 是否只监听 127.0.0.1 → 改完配置有没有杀掉 App 重开（已建立的连接不会迁移）。
 
 ## 更新记录
+
+### v1.9.0
+
+**视频转发**：视频终于走代理了。这一版只做一件事，但它是 1.7 以来所有「只有视频不行」的终点。
+
+- 新增 `YTPMediaRelay`：`AVURLAsset` 的媒体地址改写成 `http://127.0.0.1:<端口>/v/<base64url>`，本地服务用**带代理字典的 `NSURLSession`** 取流再转发；m3u8 清单与分片一起改写，`Range` 透传并在上游忽略时自己切片。
+- 设置界面「高级」新增**视频转发**开关，默认开。改写时每次都重读配置，所以**切换即时生效，不需要重启 App**。
+- 去掉 1.8.2 的媒体探针（`YTPMediaProbe`）。它已经完成使命：`IOSAppProxy-19.log` 证明视频在 X 进程内用 `AVURLAsset` 加载。同时去掉了 `AVPlayerItem` / `AVPlayer` 的观测 hook —— 它们对功能没有贡献，却是「播一会儿闪退」的主要风险面。
+- 本地服务守住的几件事：只改白名单媒体地址、失败回退原地址、`SO_NOSIGPIPE`（防播放器断开时被 `SIGPIPE` 打死）、并发 8 并排队、单响应 32 MiB 上限、一连接一请求。
+- 心跳日志把媒体计数换成分级读数：`媒体入口 / 改写 / 收请求 / 成功 / 失败 / 清单`，并在启动 20 秒时直接给出「哪一级是 0」的结论。
+
+### v1.8.2
+
+只观察不改行为的一版，用来把「视频到底在哪里加载」这件事定死。
+
+- 新增媒体探针，记录 `AVURLAsset` / `AVPlayerItem` / `AVPlayer` / `NSURLSession` 上出现的媒体地址，单进程预算 40 行。
+- 结论见 `IOSAppProxy-19.log`：`media: AVURLAsset(类方法) → https://video.twimg.com/.../m3u8` 共 20 次，全在本进程 —— 改写 URL 可行。
+- 同时确认「把系统代理指向自己」那条路走不通：被查询 14 次、监听端口 0 连接（`隧道累计=0`）。
 
 ### v1.5.1
 

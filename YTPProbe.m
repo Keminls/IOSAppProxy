@@ -16,7 +16,7 @@
 #import "YTPGestureController.h"
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
-#import "YTPMediaProbe.h"
+#import "YTPMediaRelay.h"
 #import "YTPRuntime.h"
 #import "YTPSessionProxy.h"
 #import "YTPTunnel.h"
@@ -321,7 +321,8 @@ void YTPProbeSelfTestNow(void) {
 
 static void ytp_probe_heartbeat(void) {
     YTPLogLine("stat: 注入=%d 读字典=%d connect命中=%d gai命中=%d 隧道累计=%d "
-               "sysproxy命中=%d 监听端口=%d 回退上游=%d 媒体资源=%d 会话视频请求=%d",
+               "sysproxy命中=%d 监听端口=%d 回退上游=%d "
+               "媒体入口=%d 改写=%d 收请求=%d 成功=%d 失败=%d 清单=%d",
                YTPSessionProxyInjectCount(),
                YTPSessionProxyGetterReads(),
                YTPConnectHitCount(),
@@ -330,8 +331,12 @@ static void ytp_probe_heartbeat(void) {
                YTPSystemProxyHitCount(),
                YTPLocalProxyListenerPort(),
                YTPSystemProxyListenerMissed(),
-               YTPMediaAssetCount(),
-               YTPMediaSessionCount());
+               YTPMediaRelayHookCount(),
+               YTPMediaRelayRewriteCount(),
+               YTPMediaRelayServeCount(),
+               YTPMediaRelayOKCount(),
+               YTPMediaRelayFailCount(),
+               YTPMediaRelayPlaylistCount());
 }
 
 #pragma mark - 调度
@@ -400,6 +405,25 @@ static void ytp_probe_step(int step) {
                        " connect hook，代理只依赖会话层字典（这是 X 的正常形态，不是故障）");
         } else {
             YTPLogLine("stat: connect 命中 %d 次，低层 hook 参与了转发", hits);
+        }
+
+        // 视频转发按「哪一级先变 0」判读，不用把整份日志读完：
+        // 入口 0 → 没播放过或媒体不在本进程；改写 0 → 域名不在白名单；
+        // 收请求 0 → 播放器没来取（最常见是 ATS 拦了明文 loopback）。
+        int entry   = YTPMediaRelayHookCount();
+        int rewrite = YTPMediaRelayRewriteCount();
+        int serve   = YTPMediaRelayServeCount();
+        if (entry == 0) {
+            YTPLogLine("stat: 视频转发 · AVURLAsset 入口 0 次 —— 还没播放过视频，"
+                       "或媒体加载不在本进程");
+        } else if (rewrite == 0) {
+            YTPLogLine("stat: 视频转发 · 入口 %d 次但改写 0 —— 域名/后缀不在白名单", entry);
+        } else if (serve == 0) {
+            YTPLogLine("stat: 视频转发 · 改写 %d 次但本地服务 0 请求 —— 播放器没来取，"
+                       "多为 ATS 拦了 http://127.0.0.1（看 video: 行）", rewrite);
+        } else {
+            YTPLogLine("stat: 视频转发 · 改写 %d · 收请求 %d · 成功 %d · 失败 %d",
+                       rewrite, serve, YTPMediaRelayOKCount(), YTPMediaRelayFailCount());
         }
     }
 

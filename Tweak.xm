@@ -48,7 +48,7 @@
 #import "YTPLog.h"
 #import "YTPNotifier.h"
 #import "YTPProbe.h"
-#import "YTPMediaProbe.h"
+#import "YTPMediaRelay.h"
 #import "YTPRuntime.h"
 #import "YTPSessionProxy.h"
 #import "YTPTunnel.h"
@@ -72,7 +72,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.8.2"
+#define YTP_VERSION "1.9.0"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -1557,14 +1557,16 @@ __attribute__((constructor)) static void ytp_init(void) {
         //    几条连接去量上游。代理没启用时它自己会立刻退出。
         YTPProbeStart();
 
-        // ④ 媒体探针：只记录 AVURLAsset / AVPlayerItem / NSURLSession 的
-        //    视频 URL，不改任何行为。1.8.1 证明了「系统代理指向自己」收不到
-        //    连接，需要先确认视频的网络 I/O 到底在不在本进程，再决定是走
-        //    AVAssetResourceLoader 接管，还是承认进程内无解。
+        // ④ 视频转发：只 hook AVURLAsset 的两个 URL 入口，命中媒体地址时
+        //    改写成 127.0.0.1 上的本地服务，字节由「带代理字典的 NSURLSession」
+        //    拉回来。1.8.2 的探针（IOSAppProxy-19.log）证明视频确实在本进程
+        //    用 AVURLAsset 加载，所以这条路能生效；「系统代理指向自己」那条
+        //    已被证伪（被查询 14 次、0 连接进来），1.8.1 的监听保留只为诊断。
+        //    是否真的改写由配置里的「视频转发」决定，开关可随时切换。
         @try {
-            YTPMediaProbeInstall();
+            YTPMediaRelayInstall();
         } @catch (NSException *e) {
-            YTPLogLine("ctor: 媒体探针安装异常 %s", e.reason.UTF8String ?: "?");
+            YTPLogLine("ctor: 视频转发安装异常 %s", e.reason.UTF8String ?: "?");
         }
 #endif
 
