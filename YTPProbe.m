@@ -104,8 +104,10 @@ static void ytp_probe_burst(const ytp_hook_config *cfg,
         } else {
             out->fail++;
             if (out->firstErr[0] == '\0') {
+                // errs 是一整块 calloc 出来的缓冲区，按 96 字节一条切；
+                // 写 errs[i] 拿到的是 char 而不是字符串（编译告警指的就是这里）。
                 snprintf(out->firstErr, sizeof(out->firstErr), "%s",
-                         ms[i] == -2.0 ? "thread not run" : errs[i]);
+                         ms[i] == -2.0 ? "thread not run" : (errs + i * 96));
             }
         }
     }

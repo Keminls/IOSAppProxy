@@ -263,8 +263,8 @@ static void ytp_mr_stream_detach(YTPMRStream *stream) {
     pthread_mutex_unlock(&gStreamLock);
 }
 
-/// 所有写都从这里过：dealloc 之前把 fd 置 -1 再 close，
-/// 迟到的回调看到 -1 直接放弃，不会写到已经被复用的 fd 上。
+/// 所有写都从这里过。连接线程真正 close 之前会先 release（把 fd 置 -1），
+/// 迟到的回调看到 -1 就直接放弃，不会写到已经被复用的 fd 上。
 static BOOL ytp_mr_stream_send(YTPMRStream *stream, const void *bytes, size_t length) {
     if (!stream || !bytes || length == 0) return YES;
     pthread_mutex_lock(&stream->ioLock);
@@ -272,18 +272,6 @@ static BOOL ytp_mr_stream_send(YTPMRStream *stream, const void *bytes, size_t le
     if (stream.fd >= 0) ok = ytp_mr_send_all(stream.fd, bytes, length);
     pthread_mutex_unlock(&stream->ioLock);
     return ok;
-}
-
-static void ytp_mr_stream_close(YTPMRStream *stream) {
-    if (!stream) return;
-    pthread_mutex_lock(&stream->ioLock);
-    int fd = stream.fd;
-    stream.fd = -1;
-    pthread_mutex_unlock(&stream->ioLock);
-    if (fd >= 0) {
-        shutdown(fd, SHUT_RDWR);
-        close(fd);
-    }
 }
 
 static NSData *ytp_mr_head_data(NSInteger status, NSString *contentType,
@@ -299,6 +287,15 @@ static NSData *ytp_mr_head_data(NSInteger status, NSString *contentType,
     [head appendString:@"Cache-Control: no-store\r\n"];
     [head appendString:@"Connection: close\r\n\r\n"];
     return [head dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+/// 交还 fd：置 -1 之后任何迟到的回调都不会再动这个 socket。
+/// 真正的 close 留给连接线程（它拿着原始 fd），两边靠 ioLock 串行。
+static void ytp_mr_stream_release(YTPMRStream *stream) {
+    if (!stream) return;
+    pthread_mutex_lock(&stream->ioLock);
+    stream.fd = -1;
+    pthread_mutex_unlock(&stream->ioLock);
 }
 
 #pragma mark - 取流代理
@@ -820,6 +817,7 @@ static void ytp_mr_serve_one(int fd, NSString *requestLine,
         }
     }
 
+    ytp_mr_stream_release(stream);
     ytp_mr_stream_detach(stream);
 }
 
