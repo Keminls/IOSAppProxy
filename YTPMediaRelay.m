@@ -449,6 +449,14 @@ static void ytp_mr_serve_one(int fd, NSString *requestLine,
     __sync_fetch_and_add(&gServeCount, 1);
     NSString *range = headers[@"range"];
 
+    // 清单（m3u8）一定要完整的一份：如果让它跟着 Range 走，上游回 206 时
+    // 我们拿到的就是被切过的一段，改写分片地址那一步直接失效，
+    // 播放器随后会去直连原始分片 —— 又回到「只有视频不行」。
+    // 清单只有几 KB，忽略 Range 的代价可以忽略。
+    NSString *pathLower = origin.path.lowercaseString;
+    BOOL looksLikePlaylist = [pathLower hasSuffix:@".m3u8"] || [pathLower hasSuffix:@".m3u"];
+    if (looksLikePlaylist) range = nil;
+
     int budget = __sync_fetch_and_sub(&gServeLogLeft, 1);
     if (budget > 0) {
         YTPLogLine("video: 本地服务 %@ %@%@ · %@",

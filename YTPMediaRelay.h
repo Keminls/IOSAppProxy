@@ -50,7 +50,7 @@ FOUNDATION_EXPORT int YTPMediaRelayFailCount(void);
 FOUNDATION_EXPORT int YTPMediaRelayPlaylistCount(void);
 
 /// 最后一次失败的原因（HTTP 状态 / NSError code），给面板直接显示。
-FOUNDATION_EXPORT NSString *YTPMediaRelayLastFail(void);
+FOUNDATION_EXPORT NSString * _Nullable YTPMediaRelayLastFail(void);
 
 /// 一行状态，如「127.0.0.1:51234 · 改写 12 · 转发 40 · 成功 39 · 失败 1」。
 FOUNDATION_EXPORT NSString *YTPMediaRelayStatusLine(void);

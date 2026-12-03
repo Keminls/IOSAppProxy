@@ -659,9 +659,9 @@ static const uint16_t kYTPTestTargetPort   = 443;
                 ? [NSString stringWithFormat:@"\n本机代理接管：累计 %d 条，当前 %d 条",
                    lpTotal, YTPLocalProxyActiveCount()]
                 : @"";
-            // 双层架构：会话层管首页 / 列表 / 缩略图（NSURLSession），
-            // 隧道层管 Cronet / AVPlayer 的视频 CONNECT。分别显示，
-            // 用户能一眼看出是哪一层没生效。
+            // 分层显示：会话层管首页 / 列表 / 缩略图（NSURLSession），
+            // 视频转发管 AVFoundation 的媒体，隧道层管自己建 TCP 的连接。
+            // 分开列，用户能一眼看出是哪一层没生效。
             NSString *layers = [NSString stringWithFormat:
                 @"\n会话层（首页/列表）：%@\n隧道层（低级 CONNECT）：%@\n视频转发（AVFoundation）：%@\n系统代理层：%@\nconnect 命中：%d 次%@",
                 (YTPSessionProxyInstalled() && [YTProxyConfig shared].enabled
@@ -687,7 +687,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
             return [NSString stringWithFormat:
                     @"App：%@%@%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
                     YTPCurrentBundleID(), layers, lp,
-                    dead ? @"\n⚠️ 隧道层没挂上，视频可能走直连；会话层不受影响" : @""];
+                    dead ? @"\n⚠️ 隧道层没挂上：自己建 TCP 的连接拦不到；会话层与视频转发不受影响" : @""];
         }
         case YTPSectionServer:
             return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。\n⚠️ 保存后需要重启 App 才生效：NSURLSession 的代理字典在 session 建立时就固定下来了，已存在的长连接不会切换。",
