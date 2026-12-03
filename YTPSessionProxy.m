@@ -45,6 +45,62 @@ static void YTPSessionApply(NSURLSessionConfiguration *config, const char *where
 
 #pragma mark - 代理字典
 
+/// 只按配置拼字典，不看 Hook 范围。自检要用这个版本：
+/// 用户把范围改成「关闭」时字典是 nil，但自检仍然应该测「他填的这个代理通不通」。
+static NSDictionary *ytp_build_dict(const ytp_hook_config *cfg) {
+    if (!cfg->ready || !cfg->enabled) return nil;
+    if (cfg->host[0] == '\0' || cfg->port == 0) return nil;
+
+    NSString *host = [NSString stringWithUTF8String:cfg->host];
+    if (!host) return nil;
+    NSNumber *port = @(cfg->port);
+
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+
+    if (cfg->type == YTPProxyTypeHTTP) {
+        // CFNetwork 里 HTTP 与 HTTPS 是**两组独立键**。只给 HTTPEnable 那组，
+        // 遇到 https:// 请求会完全不生效 —— 这正是参考实现「HTTP 代理不生效」
+        // 的原因（YouTube 全是 HTTPS）。两组都指向同一个 CONNECT 代理。
+        d[@"HTTPEnable"]  = @1;
+        d[@"HTTPProxy"]   = host;
+        d[@"HTTPPort"]    = port;
+        d[@"HTTPSEnable"] = @1;
+        d[@"HTTPSProxy"]  = host;
+        d[@"HTTPSPort"]   = port;
+    } else {
+        // SOCKS 是传输层代理，一组键覆盖全部 TCP 流量
+        d[@"SOCKSEnable"] = @1;
+        d[@"SOCKSProxy"]  = host;
+        d[@"SOCKSPort"]   = port;
+    }
+
+    if (cfg->user[0] || cfg->pass[0]) {
+        NSString *u = cfg->user[0] ? [NSString stringWithUTF8String:cfg->user] : @"";
+        NSString *p = cfg->pass[0] ? [NSString stringWithUTF8String:cfg->pass] : @"";
+        d[@"Username"]            = u ?: @"";
+        d[@"Password"]            = p ?: @"";
+        d[@"HTTPProxyUsername"]   = u ?: @"";
+        d[@"HTTPProxyPassword"]   = p ?: @"";
+        d[@"HTTPSProxyUsername"]  = u ?: @"";
+        d[@"HTTPSProxyPassword"]  = p ?: @"";
+        d[@"SOCKSProxyUsername"]  = u ?: @"";
+        d[@"SOCKSProxyPassword"]  = p ?: @"";
+    }
+
+    // 关掉 PAC / WPAD，避免系统脚本把我们的显式设置覆盖掉
+    d[@"ProxyAutoConfigEnable"]    = @0;
+    d[@"ProxyAutoDiscoveryEnable"] = @0;
+
+    return d;
+}
+
+/// 忽略 Hook 范围，只判断「配置本身有效」时返回字典。自检专用。
+NSDictionary *YTPSessionProxyDictionaryIgnoringScope(void) {
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    return ytp_build_dict(&cfg);
+}
+
 NSDictionary *YTPSessionProxyDictionary(void) {
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
@@ -68,47 +124,7 @@ NSDictionary *YTPSessionProxyDictionary(void) {
 
     if (cfg.host[0] == '\0' || cfg.port == 0) return nil;
 
-    NSString *host = [NSString stringWithUTF8String:cfg.host];
-    if (!host) return nil;
-    NSNumber *port = @(cfg.port);
-
-    NSMutableDictionary *d = [NSMutableDictionary dictionary];
-
-    if (cfg.type == YTPProxyTypeHTTP) {
-        // CFNetwork 里 HTTP 与 HTTPS 是**两组独立键**。只给 HTTPEnable 那组，
-        // 遇到 https:// 请求会完全不生效 —— 这正是参考实现「HTTP 代理不生效」
-        // 的原因（YouTube 全是 HTTPS）。两组都指向同一个 CONNECT 代理。
-        d[@"HTTPEnable"]  = @1;
-        d[@"HTTPProxy"]   = host;
-        d[@"HTTPPort"]    = port;
-        d[@"HTTPSEnable"] = @1;
-        d[@"HTTPSProxy"]  = host;
-        d[@"HTTPSPort"]   = port;
-    } else {
-        // SOCKS 是传输层代理，一组键覆盖全部 TCP 流量
-        d[@"SOCKSEnable"] = @1;
-        d[@"SOCKSProxy"]  = host;
-        d[@"SOCKSPort"]   = port;
-    }
-
-    if (cfg.user[0] || cfg.pass[0]) {
-        NSString *u = cfg.user[0] ? [NSString stringWithUTF8String:cfg.user] : @"";
-        NSString *p = cfg.pass[0] ? [NSString stringWithUTF8String:cfg.pass] : @"";
-        d[@"Username"]            = u ?: @"";
-        d[@"Password"]            = p ?: @"";
-        d[@"HTTPProxyUsername"]   = u ?: @"";
-        d[@"HTTPProxyPassword"]   = p ?: @"";
-        d[@"HTTPSProxyUsername"]  = u ?: @"";
-        d[@"HTTPSProxyPassword"]  = p ?: @"";
-        d[@"SOCKSProxyUsername"]  = u ?: @"";
-        d[@"SOCKSProxyPassword"]  = p ?: @"";
-    }
-
-    // 关掉 PAC / WPAD，避免系统脚本把我们的显式设置覆盖掉
-    d[@"ProxyAutoConfigEnable"]    = @0;
-    d[@"ProxyAutoDiscoveryEnable"] = @0;
-
-    return d;
+    return ytp_build_dict(&cfg);
 }
 
 #pragma mark - Swizzle helper（兼容继承来的实现）

@@ -13,6 +13,7 @@
 #import "YTPProbe.h"
 
 #import "YTPHookConfig.h"
+#import "YTPGestureController.h"
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
 #import "YTPRuntime.h"
@@ -139,6 +140,182 @@ static void ytp_probe_report(const char *label, const char *host, uint16_t port,
     }
 }
 
+#pragma mark - 端到端自检（真实 HTTPS）
+
+// 前面那个 YTPProbeOnce 只能证明「到代理的 CONNECT 握手通」，证明不了
+// 「数据能不能真的流过去」。而用户遇到的恰恰是后者：握手 90 ms，页面照样白屏。
+// 所以这里直接用 NSURLSession 发一条真实 HTTPS 请求 —— 和 X 走的完全是
+// 同一条路（CFNetwork + 同一份代理字典），再用 task metrics 把时间拆开：
+// DNS / 连接 / TLS / 首包，哪一段炸了一眼就能看到。
+
+typedef struct {
+    int    ok;          // 1 = 拿到响应
+    int    status;
+    double totalMs;
+    double dnsMs;       // -1 表示该阶段没记录
+    double connMs;
+    double tlsMs;
+    double ttfbMs;
+    char   err[160];
+    char   proto[16];
+} ytp_http_result;
+
+@interface YTPProbeHTTPDelegate : NSObject <NSURLSessionTaskDelegate>
+@property (nonatomic, strong) NSURLSessionTaskMetrics *metrics;
+@end
+
+@implementation YTPProbeHTTPDelegate
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
+    self.metrics = metrics;
+}
+@end
+
+static void ytp_http_get(NSString *url, NSDictionary *proxy,
+                         NSTimeInterval timeout, ytp_http_result *out) {
+    memset(out, 0, sizeof(*out));
+    out->dnsMs = out->connMs = out->tlsMs = out->ttfbMs = -1.0;
+    snprintf(out->proto, sizeof(out->proto), "?");
+
+    NSURLSessionConfiguration *c = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    if (proxy) c.connectionProxyDictionary = proxy;
+    c.timeoutIntervalForRequest  = timeout;
+    c.timeoutIntervalForResource = timeout;
+    c.waitsForConnectivity       = NO;
+    c.requestCachePolicy         = NSURLRequestReloadIgnoringLocalCacheData;
+
+    YTPProbeHTTPDelegate *del = [YTPProbeHTTPDelegate new];
+    NSOperationQueue *q = [NSOperationQueue new];
+    q.maxConcurrentOperationCount = 1;
+
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:c
+                                                          delegate:del
+                                                     delegateQueue:q];
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSInteger status = 0;
+    __block NSError  *gerr   = nil;
+
+    NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:url]
+                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                     timeoutInterval:timeout];
+
+    NSTimeInterval begin = [NSDate timeIntervalSinceReferenceDate];
+    [[session dataTaskWithRequest:req
+                completionHandler:^(NSData *data, NSURLResponse *resp, NSError *e) {
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+            status = [(NSHTTPURLResponse *)resp statusCode];
+        }
+        gerr = e;
+        dispatch_semaphore_signal(sem);
+    }] resume];
+
+    // 多等 3 秒兜底：CFNetwork 自己也会超时，但别让自检卡死在这个线程上
+    long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW,
+                                    (int64_t)((timeout + 3.0) * NSEC_PER_SEC)));
+    out->totalMs = ([NSDate timeIntervalSinceReferenceDate] - begin) * 1000.0;
+
+    if (waited != 0) {
+        snprintf(out->err, sizeof(out->err), "整体超时（>%.0f 秒）", timeout);
+    } else if (gerr) {
+        snprintf(out->err, sizeof(out->err), "%s（code=%ld）",
+                 gerr.localizedDescription.UTF8String ?: "?",
+                 (long)gerr.code);
+    } else {
+        out->ok = 1;
+        out->status = (int)status;
+    }
+
+    NSURLSessionTaskTransactionMetrics *tm = del.metrics.transactionMetrics.lastObject;
+    if (tm) {
+        if (tm.domainLookupStartDate && tm.domainLookupEndDate) {
+            out->dnsMs = [tm.domainLookupEndDate timeIntervalSinceDate:tm.domainLookupStartDate] * 1000.0;
+        }
+        if (tm.connectStartDate && tm.connectEndDate) {
+            out->connMs = [tm.connectEndDate timeIntervalSinceDate:tm.connectStartDate] * 1000.0;
+        }
+        if (tm.secureConnectionStartDate && tm.secureConnectionEndDate) {
+            out->tlsMs = [tm.secureConnectionEndDate timeIntervalSinceDate:tm.secureConnectionStartDate] * 1000.0;
+        }
+        if (tm.requestStartDate && tm.responseStartDate) {
+            out->ttfbMs = [tm.responseStartDate timeIntervalSinceDate:tm.requestStartDate] * 1000.0;
+        }
+        if (tm.networkProtocolName.length) {
+            snprintf(out->proto, sizeof(out->proto), "%s", tm.networkProtocolName.UTF8String);
+        }
+    }
+
+    [session finishTasksAndInvalidate];
+}
+
+static void ytp_http_report(const char *label, const char *url, const ytp_http_result *r) {
+    if (!r->ok) {
+        YTPLogLine("self: ❌ %s %s 失败：%s（总耗时 %.0f ms）",
+                   label, url, r->err, r->totalMs);
+        return;
+    }
+    YTPLogLine("self: ✅ %s %s %d，总耗时 %.0f ms（DNS %.0f / 连接 %.0f / TLS %.0f / 首包 %.0f）proto=%s",
+               label, url, r->status, r->totalMs,
+               r->dnsMs, r->connMs, r->tlsMs, r->ttfbMs, r->proto);
+
+    // 握手快、首包慢 = 代理收下了 CONNECT 但没把数据转过去（常见于上游节点挂了）
+    if (r->ttfbMs > 3000) {
+        YTPLogLine("self: ⚠️ %s 首包 %.0f ms —— 隧道建起来了但数据迟迟不回，"
+                   "问题在上游转发，不在本地建连", url, r->ttfbMs);
+    }
+}
+
+/// 启动 3 秒后自动跑一次：把「代理到底生不生效」变成一条明确的结论。
+static void ytp_quick_self_test(void) {
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    if (!cfg.ready || !cfg.enabled) return;
+
+    NSDictionary *d = YTPSessionProxyDictionaryIgnoringScope();
+    if (!d) return;
+
+    YTPLogLine("self: 开始端到端自检（%s %s:%u，范围=%s）",
+               cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
+               cfg.host, (unsigned int)cfg.port,
+               cfg.scope > YTP_SCOPE_OFF ? "参与注入" : "关闭（仅测试配置）");
+
+    ytp_http_result yt, xx;
+    ytp_http_get(@"https://www.youtube.com/generate_204", d, 12.0, &yt);
+    ytp_http_report("基线", "www.youtube.com", &yt);
+
+    ytp_http_get(@"https://x.com/robots.txt", d, 12.0, &xx);
+    ytp_http_report("疑似", "x.com", &xx);
+
+    NSString *msg;
+    if (yt.ok && xx.ok) {
+        msg = [NSString stringWithFormat:@"✅ 代理自检通过 · YouTube %.0f ms · x.com %.0f ms",
+               yt.totalMs, xx.totalMs];
+    } else if (yt.ok && !xx.ok) {
+        msg = [NSString stringWithFormat:@"⚠️ YouTube 通（%.0f ms），x.com 失败：%s",
+               yt.totalMs, xx.err];
+    } else if (!yt.ok) {
+        msg = [NSString stringWithFormat:@"❌ 代理不通：%s\n核对协议与端口（HTTP 7890 / SOCKS5 7891）",
+               yt.err];
+    } else {
+        msg = @"代理自检结果异常（看日志）";
+    }
+
+    YTPLogLine("self: 结论 %s", msg.UTF8String);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        YTPShowNotice(msg);
+    });
+}
+
+void YTPProbeSelfTestNow(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            ytp_quick_self_test();
+        }
+    });
+}
+
 #pragma mark - 心跳
 
 static void ytp_probe_heartbeat(void) {
@@ -225,6 +402,16 @@ static void ytp_probe_step(int step) {
 void YTPProbeStart(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // ① 3 秒：先跑端到端自检，用真实 HTTPS 请求判定「这个代理到底通不通」。
+        //    用户反馈「设置了代理但不生效」时，这一条结论比任何日志都直接。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                ytp_quick_self_test();
+            }
+        });
+
+        // ② 8 秒起：心跳 + 并发握手探测
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(kYTPProbeTimes[0] * NSEC_PER_SEC)),
                        ytp_probe_queue(), ^{

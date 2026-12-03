@@ -11,6 +11,7 @@
 #import "YTPHookConfig.h"
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
+#import "YTPProbe.h"
 #import "YTPRuntime.h"
 #import "YTPSessionProxy.h"
 #import "YTPTunnel.h"
@@ -360,6 +361,28 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
+- (void)selfTestTapped {
+    if (![YTProxyConfig shared].enabled) {
+        [self showAlertWithTitle:@"代理没开" message:@"先把「启用代理」打开，自检才有意义。"];
+        return;
+    }
+    // 自检不做任何假设，直接用当前已保存的配置，通过 NSURLSession 发真实请求。
+    self.testResult = @"⏳ 正在做端到端自检（真实 HTTPS，最多约 30 秒）…";
+    [self.tableView reloadData];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.testResult = @"自检已发起，完整结论在日志里（self: 开头的行）。\n"
+                                @"如果每秒都刷不出内容，先看这条结论，再决定改协议还是改端口。";
+        [strongSelf.tableView reloadData];
+    });
+
+    YTPProbeSelfTestNow();
+}
+
 - (void)testTapped {
     if (self.testing) return;
     [self.view endEditing:YES];
@@ -445,7 +468,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         case YTPSectionSwitch:   return 1;
         case YTPSectionServer:   return 5;
         case YTPSectionAdvanced: return 2;
-        case YTPSectionDiagnose: return 3;
+        case YTPSectionDiagnose: return 4;
         default:                 return 0;
     }
 }
@@ -527,6 +550,10 @@ static const uint16_t kYTPTestTargetPort   = 443;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             }
         } else if (indexPath.row == 1) {
+            cell.textLabel.text = @"端到端自检（真实 HTTPS）";
+            cell.textLabel.textColor = self.view.tintColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = @"查看运行日志";
             cell.textLabel.textColor = self.view.tintColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -585,6 +612,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
         if (indexPath.row == 0) {
             [self testTapped];
         } else if (indexPath.row == 1) {
+            [self selfTestTapped];
+        } else if (indexPath.row == 2) {
             [self showLogTapped];
         } else {
             [self resetTapped];
