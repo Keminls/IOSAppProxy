@@ -71,7 +71,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.7.3"
+#define YTP_VERSION "1.8.0"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -132,6 +132,43 @@ static int     (*orig_connect)(int, const struct sockaddr *, socklen_t) = NULL;
 static int     (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
 static ssize_t (*orig_sendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
 static ssize_t (*orig_sendmsg)(int, const struct msghdr *, int) = NULL;
+static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void) = NULL;
+
+#pragma mark - 系统代理查询拦截（v1.8.0）
+
+//  iOS 上「帖子和图片能看、视频不能播」的根因就在这一层：
+//
+//    · NSURLSession 读 NSURLSessionConfiguration.connectionProxyDictionary
+//      → 会话层注入就够了，这是帖子/图片能通的原因；
+//    · AVPlayer / AVFoundation 不读那个字典，它读**系统代理**，
+//      入口是 CFNetworkCopySystemProxySettings()。
+//
+//  1.7.x 的日志给了铁证：X 里 connect 命中 0、getaddrinfo 命中 0，
+//  说明 CFNetwork 的网络栈是自包含的 —— 它内部直接调 socket / DNS，
+//  根本不经过我们替换的任何 __got 槽位，槽位重绑定对视频永远无效。
+//
+//  但 CFNetworkCopySystemProxySettings 是**跨镜像**调用的，走 __got，
+//  槽位重绑定能改到。改掉它，CFNetwork 就会认为系统配置了代理，
+//  视频的 TCP 连接会主动连到我们的代理端口，而不是直连目标 IP。
+static CFDictionaryRef ytp_CFNetworkCopySystemProxySettings(void) {
+    NSDictionary *proxy = YTPSessionProxyDictionary();
+    if (proxy) {
+        static int sLogged = 0;
+        int n = __sync_fetch_and_add(&sLogged, 1);
+        if (n < 8) {
+            ytp_hook_config c;
+            YTPHookConfigSnapshot(&c);
+            YTPLogLine("sysproxy: 系统代理查询 → 返回 %s %s:%u（第 %d 次）",
+                       c.type == YTPProxyTypeHTTP ? "http" : "socks5",
+                       c.host, (unsigned int)c.port, n + 1);
+        }
+        // 调用方会 CFRelease，这里必须交给它一个 +1 的引用。
+        return (CFDictionaryRef)CFRetain((__bridge CFTypeRef)proxy);
+    }
+    if (orig_CFNetworkCopySystemProxySettings)
+        return orig_CFNetworkCopySystemProxySettings();
+    return NULL;
+}
 
 // 线程级重入闸门：hook 里任何可能回到网络栈的动作都要挡住
 static __thread int t_in_ytp = 0;
@@ -701,9 +738,10 @@ typedef struct {
     const char *name;
     void       *target;
     void       *replacement;
+    int         hits;      // 本进程内实际替换掉的槽位数，用来判断要不要 inline 兜底
 } ytp_rebind_spec;
 
-static ytp_rebind_spec gSpecs[4];
+static ytp_rebind_spec gSpecs[8];
 static int  gSpecCount     = 0;
 static int  gPatched       = 0;
 static int  gScannedImages = 0;
@@ -855,6 +893,7 @@ static void ytp_scan_section(const struct section_64 *sect, intptr_t slide, uint
             }
             if (ytp_write_slot(base + k * sizeof(void *), value)) {
                 gPatched++;
+                gSpecs[i2].hits++;
                 if (gHitLogLeft > 0) {
                     gHitLogLeft--;
                     const char *img   = _dyld_get_image_name(imgIndex);
@@ -976,7 +1015,17 @@ static void ytp_prepare_specs(void) {
         { "getaddrinfo", (void *)ytp_getaddrinfo },
         { "sendto",      (void *)ytp_sendto      },
         { "sendmsg",     (void *)ytp_sendmsg     },
+        // v1.8.0：视频 / AVPlayer 唯一的入口。见 ytp_CFNetworkCopySystemProxySettings。
+        { "CFNetworkCopySystemProxySettings", (void *)ytp_CFNetworkCopySystemProxySettings },
     };
+
+    // CFNetwork 在 ctor 时通常已由主程序加载，但 dlsym 拿不到就白搭一次。
+    // 显式 dlopen 一次，代价可忽略，能避免「第一次扫不到、之后再也不重试」。
+    if (!dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings")) {
+        void *cf = dlopen("/System/Library/Frameworks/CFNetwork.framework/CFNetwork",
+                          RTLD_NOW | RTLD_GLOBAL);
+        YTPLogLine("got: 预加载 CFNetwork %s", cf ? "成功" : "失败");
+    }
 
     gSpecCount = 0;
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
@@ -998,6 +1047,8 @@ static void ytp_prepare_specs(void) {
             orig_sendto = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))target;
         if (!strcmp(table[i].name, "sendmsg"))
             orig_sendmsg = (ssize_t (*)(int, const struct msghdr *, int))target;
+        if (!strcmp(table[i].name, "CFNetworkCopySystemProxySettings"))
+            orig_CFNetworkCopySystemProxySettings = (CFDictionaryRef (*)(void))target;
     }
 }
 
@@ -1069,6 +1120,7 @@ void YTPHookRescan(void) {
 #pragma mark - 安装
 
 static BOOL ytp_try_inline_hooks(void);
+static BOOL ytp_ensure_system_proxy_hook(void);
 
 static void ytp_install_hooks(void) {
     ytp_hook_config cfg;
@@ -1112,8 +1164,30 @@ static void ytp_install_hooks(void) {
         g_engineName   = @"槽位重绑定";
         g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
         YTPLogLine("hook: 安装完成，引擎=槽位重绑定（%d 处）", gPatched);
-        return;
     }
+
+    // v1.8.0：视频 / AVPlayer 只认系统代理，这一层要单独确认挂没挂上。
+    // 它和上面的 21 处是两回事：那 21 处都在 X 自己的 dylib 里，
+    // 覆盖的是帖子和 API；视频走 CFNetwork 内部的栈，只有这一层能拦。
+    int sysHits = 0;
+    for (int i2 = 0; i2 < gSpecCount; i2++) {
+        if (!strcmp(gSpecs[i2].name, "CFNetworkCopySystemProxySettings")) {
+            sysHits = gSpecs[i2].hits;
+            break;
+        }
+    }
+    // inline 改的是函数入口，所有调用方（含 CFNetwork / AVFoundation 内部）
+    // 都会经过；槽位重绑定只覆盖「显式导入这个符号」的那几个调用点。
+    // 所以这里优先 inline，槽位只作补充。
+    if (ytp_ensure_system_proxy_hook()) {
+        YTPLogLine("sysproxy: inline 已挂上（槽位命中 %d 处），视频请求会走本层", sysHits);
+    } else if (sysHits > 0) {
+        YTPLogLine("sysproxy: inline 不可用，仅靠槽位命中 %d 处（只覆盖 X 代码的直接调用）", sysHits);
+    } else {
+        YTPLogLine("sysproxy: 层挂不上（无 MSHookFunction 且槽位为 0），视频预计仍打不开");
+    }
+
+    if (gPatched > 0) return;
 
     // ② 一处都没换上，才拿 inline hook 当兜底（独立线程 + 5 秒超时）。
     YTPLogLine("got: 一处都没换上，尝试 inline hook 兜底");
@@ -1220,6 +1294,86 @@ static BOOL ytp_try_inline_hooks(void) {
 
     YTPLogLine("inline: 全部返回，orig_connect=%p", (void *)orig_connect);
     return (orig_connect != NULL);
+}
+
+#pragma mark - 系统代理层兜底（v1.8.0）
+
+//  只对 CFNetworkCopySystemProxySettings 一个符号做 inline。
+//
+//  为什么需要兜底：iOS 15+ 系统框架（CFNetwork / AVFoundation）的导入槽位是
+//  chained fixups 认证槽，diversity 链接时随机生成、我们不知道，硬写会在下次
+//  调用时验签失败直接崩，所以扫描整体跳过了它们（日志里「chained 认证段跳过
+//  1247 个」）。这个符号很可能就在那批里 —— 此时槽位命中 0，必须另开一条路。
+//
+//  和 1.5.1 卡死的那次不同：那次一次 hook connect / getaddrinfo / sendto /
+//  sendmsg 四个高频符号，connect 每秒被几十个线程调用；这里只 hook 一个低频
+//  符号（每条连接查一次代理），同样放可放弃的独立线程 + 3 秒超时。
+typedef struct {
+    const char *name;
+    void       *symbol;
+    void       *replace;
+    void      **result;
+    dispatch_semaphore_t sem;
+} ytp_one_job;
+
+static void *ytp_one_thread(void *arg) {
+    ytp_one_job *j = (ytp_one_job *)arg;
+    @autoreleasepool {
+        YTPLogLine("inline: 准备 hook %s", j->name);
+        pMSHookFunction(j->symbol, j->replace, j->result);
+        YTPLogLine("inline: %s 完成（原函数=%p）", j->name,
+                   j->result ? (void *)*j->result : NULL);
+    }
+    dispatch_semaphore_signal(j->sem);
+    return NULL;
+}
+
+// 超时后线程仍在跑，job 故意不释放（几十字节），避免回调时踩到已回收的内存。
+static BOOL ytp_inline_one(const char *name, void *symbol,
+                           void *replace, void **result) {
+    if (!pMSHookFunction || !symbol) return NO;
+
+    ytp_one_job *j = (ytp_one_job *)calloc(1, sizeof(ytp_one_job));
+    if (!j) return NO;
+    j->name = name; j->symbol = symbol; j->replace = replace; j->result = result;
+    j->sem = dispatch_semaphore_create(0);
+
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, ytp_one_thread, j);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        YTPLogLine("inline: %s 起不来线程 rc=%d", name, rc);
+        return NO;
+    }
+
+    long timedOut = dispatch_semaphore_wait(
+        j->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
+    if (timedOut != 0) {
+        YTPLogLine("inline: %s 3 秒没返回，放弃（不阻塞主流程）", name);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL ytp_ensure_system_proxy_hook(void) {
+    if (!orig_CFNetworkCopySystemProxySettings) {
+        void *target = dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
+        if (!target) {
+            YTPLogLine("sysproxy: 找不到符号，本层不可用");
+            return NO;
+        }
+        orig_CFNetworkCopySystemProxySettings = (CFDictionaryRef (*)(void))target;
+    }
+
+    BOOL ok = ytp_inline_one("CFNetworkCopySystemProxySettings",
+                             (void *)orig_CFNetworkCopySystemProxySettings,
+                             (void *)ytp_CFNetworkCopySystemProxySettings,
+                             (void **)&orig_CFNetworkCopySystemProxySettings);
+    if (ok) YTPLogLine("sysproxy: inline hook 生效，视频请求会走本层");
+    return ok;
 }
 
 // 真正干活的安装流程（只在后台队列执行）
