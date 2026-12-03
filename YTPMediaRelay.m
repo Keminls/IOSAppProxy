@@ -26,26 +26,22 @@
 /// 定义在文件末尾，这里先声明（清单改写与 asset 改写都会用到）。
 NSURL * _Nullable YTPMediaRelayWrapURL(NSURL *origin);
 
+// 定义在「Range」「清单改写」两节，转发代理里要先用到。
+static BOOL ytp_mr_parse_range(NSString *header, long long *start, long long *end);
+static NSString *ytp_mr_rewrite_playlist(NSString *text, NSURL *base);
+
 #pragma mark - 可调参数
 
 /// 同时服务的客户端连接数。
 ///
-/// 一开始想给 24（播放一个视频会开好几条连接），但每个连接是一个阻塞线程、
-/// 每条上游响应整包读进内存，峰值内存随上限线性上升 —— 长视频会话被 jetsam
-/// 杀掉，用户看到的就是「闪退」。8 和上游 NSURLSession 的 per-host 上限对齐，
-/// 超出的连接在 accept 侧等信号量（内核 backlog 接住），播放器看到的是
-/// 「起播慢一点」而不是「分片失败」。
+/// 播放一个视频会同时开好几条连接，而每条连接是一个阻塞线程。
+/// 8 与上游 NSURLSession 的 per-host 上限对齐；超出的连接在 accept 侧
+/// 等信号量（内核 backlog 接住），播放器看到的是「起播慢一点」，
+/// 而不是「分片失败」—— 后者会让它直接放弃这个码率。
 static const int kYTPMRMaxClients = 8;
 
 /// 请求头上限。AVFoundation 发的头很小。
 static const size_t kYTPMRMaxHeader = 16 * 1024;
-
-/// 单条上游请求的超时（分片 / 清单）。
-static const int64_t kYTPMRSemaphoreTimeout = 45LL * NSEC_PER_SEC;
-
-/// 单个响应体硬上限。HLS 分片通常几百 KB；接近这个数量级只可能是
-/// 上游忽略了 Range、开始回整个文件，那种情况宁可 502 也不要把堆撑爆。
-static const NSUInteger kYTPMRMaxBodyBytes = 32 * 1024 * 1024;
 
 #pragma mark - 状态
 
@@ -65,10 +61,13 @@ static volatile int gFailCount     = 0;
 static volatile int gPlaylistCount = 0;
 
 /// 日志预算：前若干条全记，之后每 N 条记一条，避免 512KB 日志被刷爆。
-static volatile int gRewriteLogLeft = 6;
-static volatile int gServeLogLeft   = 6;
-static volatile int gOKLogLeft      = 6;
-static volatile int gFailLogLeft    = 20;
+/// 播放列表是最吵的一类（一个视频会反复拉变体清单），预算给小一点、
+/// 之后再按 25 条抽样。
+static volatile int gRewriteLogLeft  = 6;
+static volatile int gServeLogLeft    = 6;
+static volatile int gOKLogLeft       = 6;
+static volatile int gFailLogLeft     = 20;
+static volatile int gPlaylistLogLeft = 3;
 
 static NSString *gLastFail = nil;
 static pthread_mutex_t gLastFailLock = PTHREAD_MUTEX_INITIALIZER;
@@ -169,20 +168,402 @@ static BOOL ytp_mr_send_response(int fd, NSInteger status, NSString *contentType
     return ytp_mr_send_all(fd, body.bytes, body.length);
 }
 
-#pragma mark - 上游取流
+#pragma mark - 转发参数
 
-@interface YTPMRFetchResult : NSObject
+/// 播放列表整包上限。m3u8 只有几 KB，给 4 MiB 已经很宽松；
+/// 超过它基本可以断定不是清单（或者上游回了错误页），当失败处理。
+static const NSUInteger kYTPMRMaxPlaylistBytes = 4 * 1024 * 1024;
+
+/// 一条流「多久没动静」就放弃。播放器 seek / 切码率会直接丢掉连接但
+/// 不一定会关 fd，没有这道闸，闲置的流会把 8 个并发名额占死。
+static const int64_t kYTPMRIdleCancelNs = 90LL * NSEC_PER_SEC;
+
+static int64_t ytp_mr_now_ns(void) {
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+#pragma mark - 一条流
+
+/*
+ * 为什么改成流式：
+ *
+ * v1.9.0 是「整条响应读进 NSData，再一次性写给播放器」，代价有三个：
+ *   1. 必须设 32 MiB 上限，超过就 502 —— 大文件、长视频直接播不了；
+ *   2. 首字节要等整段下完才发出，起播一定比直连慢；
+ *   3. 8 条并发 × 32 MiB 峰值能把进程顶到 jetsam 边缘。
+ *
+ * 现在响应头一到就转发给播放器，之后每个数据块原样透传，
+ * 内存里只留一个块的大小。唯一还需要整包的是 m3u8 —— 分片地址要改写，
+ * 必须拿到完整清单，而清单只有几 KB。
+ */
+
+@interface YTPMRStream : NSObject
+@property (nonatomic, assign) int fd;
+@property (nonatomic, assign) pthread_mutex_t ioLock;   ///< 保护 fd 与写操作
+@property (nonatomic, copy)   NSString *display;        ///< host+path，日志用
+@property (nonatomic, copy)   NSString *range;          ///< 客户端给的 Range
+@property (nonatomic, assign) BOOL headOnly;
+@property (nonatomic, assign) BOOL playlist;
+@property (nonatomic, assign) BOOL headerSent;
+@property (nonatomic, assign) BOOL done;
+@property (nonatomic, assign) BOOL canceledByUs;        ///< 我们自己 cancel 的，不算失败
 @property (nonatomic, assign) NSInteger status;
+@property (nonatomic, assign) long long skip;           ///< 上游忽略 Range 时，先丢掉的字节
+@property (nonatomic, assign) long long remain;         ///< 还要发多少；-1 不限
+@property (nonatomic, assign) long long total;          ///< 上游声明的总长；-1 未知
+@property (nonatomic, assign) int64_t lastActivity;
+@property (nonatomic, strong) NSMutableData *buffer;    ///< 仅清单 / 错误体
+@property (nonatomic, strong) NSURLSessionDataTask *task;
 @property (nonatomic, copy)   NSString *contentType;
-@property (nonatomic, copy)   NSString *contentRange;
-@property (nonatomic, strong) NSData   *body;
-@property (nonatomic, copy)   NSString *error;
-/// 上游 Content-Length，缺失为 -1。HEAD 要如实回答长度。
-@property (nonatomic, assign) long long expectedLength;
+@property (nonatomic, copy)   NSString *upstreamRange;  ///< 上游 Content-Range
+@property (nonatomic, copy)   NSURL *finalURL;          ///< 跟随重定向后的地址
+@property (nonatomic, strong) dispatch_semaphore_t doneSem;
 @end
 
-@implementation YTPMRFetchResult
+@implementation YTPMRStream
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_ioLock, NULL);
+        _fd = -1;
+        _remain = -1;
+        _total = -1;
+        _status = 200;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    pthread_mutex_destroy(&_ioLock);
+}
+
 @end
+
+static NSMutableDictionary<NSNumber *, YTPMRStream *> *gStreams = nil;
+static pthread_mutex_t gStreamLock = PTHREAD_MUTEX_INITIALIZER;
+
+static YTPMRStream *ytp_mr_stream_of(NSURLSessionTask *task) {
+    if (!task) return nil;
+    pthread_mutex_lock(&gStreamLock);
+    YTPMRStream *stream = gStreams[@(task.taskIdentifier)];
+    pthread_mutex_unlock(&gStreamLock);
+    return stream;
+}
+
+static void ytp_mr_stream_detach(YTPMRStream *stream) {
+    if (!stream.task) return;
+    pthread_mutex_lock(&gStreamLock);
+    [gStreams removeObjectForKey:@(stream.task.taskIdentifier)];
+    pthread_mutex_unlock(&gStreamLock);
+}
+
+/// 所有写都从这里过：dealloc 之前把 fd 置 -1 再 close，
+/// 迟到的回调看到 -1 直接放弃，不会写到已经被复用的 fd 上。
+static BOOL ytp_mr_stream_send(YTPMRStream *stream, const void *bytes, size_t length) {
+    if (!stream || !bytes || length == 0) return YES;
+    pthread_mutex_lock(&stream.ioLock);
+    BOOL ok = NO;
+    if (stream.fd >= 0) ok = ytp_mr_send_all(stream.fd, bytes, length);
+    pthread_mutex_unlock(&stream.ioLock);
+    return ok;
+}
+
+static void ytp_mr_stream_close(YTPMRStream *stream) {
+    if (!stream) return;
+    pthread_mutex_lock(&stream.ioLock);
+    int fd = stream.fd;
+    stream.fd = -1;
+    pthread_mutex_unlock(&stream.ioLock);
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+    }
+}
+
+static NSData *ytp_mr_head_data(NSInteger status, NSString *contentType,
+                                long long length, NSString *contentRange) {
+    NSMutableString *head = [NSMutableString stringWithCapacity:256];
+    [head appendFormat:@"HTTP/1.1 %ld %@\r\n", (long)status, ytp_mr_reason(status)];
+    [head appendFormat:@"Content-Type: %@\r\n",
+        contentType.length ? contentType : @"application/octet-stream"];
+    if (length >= 0) [head appendFormat:@"Content-Length: %lld\r\n", length];
+    [head appendString:@"Accept-Ranges: bytes\r\n"];
+    if (contentRange.length) [head appendFormat:@"Content-Range: %@\r\n", contentRange];
+    // 不让 AVFoundation 把我们转发的字节存进它自己的缓存。
+    [head appendString:@"Cache-Control: no-store\r\n"];
+    [head appendString:@"Connection: close\r\n\r\n"];
+    return [head dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+#pragma mark - 取流代理
+
+@interface YTPMRFetchDelegate : NSObject <NSURLSessionDataDelegate>
+@end
+
+@implementation YTPMRFetchDelegate
+
+- (void)URLSession:(NSURLSession *)session
+                      task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+                    newRequest:(NSURLRequest *)request
+             completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    // CDN 经常把清单一跳再给真身。相对分片地址要按**最终**地址解析，
+    // 不然改写出来的分片地址会差一个目录。
+    YTPMRStream *stream = ytp_mr_stream_of(task);
+    if (stream && request.URL) {
+        stream.finalURL = request.URL;
+        stream.display = [NSString stringWithFormat:@"%@%@",
+                          request.URL.host ?: @"?", request.URL.path ?: @""];
+    }
+    completionHandler(request);
+}
+
+- (void)URLSession:(NSURLSession *)session
+              dataTask:(NSURLSessionDataTask *)task
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    YTPMRStream *stream = ytp_mr_stream_of(task);
+    if (!stream) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+
+    NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]]
+        ? (NSHTTPURLResponse *)response : nil;
+    stream.status      = http ? http.statusCode : 200;
+    stream.contentType = ytp_mr_header(http, @"Content-Type");
+    stream.upstreamRange = ytp_mr_header(http, @"Content-Range");
+    stream.lastActivity  = ytp_mr_now_ns();
+
+    long long declared = [ytp_mr_header(http, @"Content-Length") longLongValue];
+    stream.total = declared > 0 ? declared : -1;
+
+    // HEAD 只回头：先把这条路走掉，免得落到下面的「攒整包」分支里
+    // 把响应吞掉 —— 播放器等不到头会一直挂着。
+    if (stream.headOnly) {
+        NSData *head = ytp_mr_head_data(stream.status, stream.contentType,
+                                        stream.total, stream.upstreamRange);
+        stream.headerSent = ytp_mr_stream_send(stream, head.bytes, head.length);
+        stream.canceledByUs = YES;
+        [task cancel];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+
+    if (!stream.playlist && stream.contentType.length &&
+        [stream.contentType rangeOfString:@"mpegurl"
+                                  options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        stream.playlist = YES;
+        stream.range = nil;          // 清单一定要完整的一份，见下方的注释
+    }
+
+    // 错误响应：体通常很小（一段 JSON / HTML），攒起来整条回给播放器，
+    // 让它拿着真实状态码去报错，而不是我们编一个。
+    if (stream.status >= 400) {
+        stream.buffer = [NSMutableData data];
+        completionHandler(NSURLSessionResponseAllow);
+        return;
+    }
+
+    if (stream.playlist) {
+        stream.buffer = [NSMutableData data];
+        completionHandler(NSURLSessionResponseAllow);
+        return;
+    }
+
+    long long start = 0, end = -1;
+    BOOL hasRange = ytp_mr_parse_range(stream.range, &start, &end);
+    NSInteger outStatus = stream.status;
+    NSString *outRange = (stream.status == 206) ? stream.upstreamRange : nil;
+    long long outLength = stream.total;
+
+    if (stream.status == 200 && hasRange) {
+        // 上游忽略了 Range，回了整个文件。自己切窗口，否则播放器收到的
+        // 字节和它要的那一段对不上，表现为「画面花 / 直接卡住」。
+        if (start < 0) {                        // bytes=-N（末尾 N 字节）
+            if (stream.total > 0) {
+                start = MAX(0LL, stream.total + start);
+                end = stream.total - 1;
+            } else {
+                start = 0;                      // 不知道总长，退化成整份
+                end = -1;
+            }
+        }
+
+        if (stream.total > 0 && start >= stream.total) {
+            NSString *overshoot = [NSString stringWithFormat:@"bytes */%lld", stream.total];
+            NSData *head = ytp_mr_head_data(416, @"text/plain", 0, overshoot);
+            ytp_mr_stream_send(stream, head.bytes, head.length);
+            stream.headerSent = YES;
+            stream.canceledByUs = YES;
+            [task cancel];
+            completionHandler(NSURLSessionResponseCancel);
+            return;
+        }
+
+        stream.skip = start;
+        long long want = (end >= 0) ? (end - start + 1) : -1;
+        if (want > 0 && stream.total > 0 && start + want > stream.total) {
+            want = stream.total - start;
+        }
+        stream.remain = want;
+        outStatus = 206;
+        outLength = want;
+        if (stream.total > 0 && want > 0) {
+            outRange = [NSString stringWithFormat:@"bytes %lld-%lld/%lld",
+                        start, start + want - 1, stream.total];
+        }
+    } else if (stream.status == 206) {
+        stream.remain = -1;
+    }
+
+    NSData *head = ytp_mr_head_data(outStatus, stream.contentType, outLength, outRange);
+    BOOL ok = ytp_mr_stream_send(stream, head.bytes, head.length);
+    stream.headerSent = ok;
+
+    if (!ok || stream.headOnly) {
+        // HEAD 只要头；写失败也没必要继续拉字节。
+        stream.canceledByUs = YES;
+        [task cancel];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)task
+    didReceiveData:(NSData *)data {
+    YTPMRStream *stream = ytp_mr_stream_of(task);
+    if (!stream || stream.done) return;
+    stream.lastActivity = ytp_mr_now_ns();
+
+    if (stream.buffer) {
+        if (stream.buffer.length + data.length > kYTPMRMaxPlaylistBytes) {
+            stream.canceledByUs = YES;
+            [task cancel];
+            return;
+        }
+        [stream.buffer appendData:data];
+        return;
+    }
+
+    NSData *chunk = data;
+    if (stream.skip > 0) {
+        if ((long long)chunk.length <= stream.skip) {
+            stream.skip -= (long long)chunk.length;
+            return;
+        }
+        NSUInteger drop = (NSUInteger)stream.skip;
+        chunk = [chunk subdataWithRange:NSMakeRange(drop, chunk.length - drop)];
+        stream.skip = 0;
+    }
+    if (stream.remain >= 0) {
+        if ((long long)chunk.length > stream.remain) {
+            chunk = [chunk subdataWithRange:NSMakeRange(0, (NSUInteger)stream.remain)];
+        }
+        stream.remain -= (long long)chunk.length;
+    }
+
+    if (!ytp_mr_stream_send(stream, chunk.bytes, chunk.length)) {
+        stream.canceledByUs = YES;
+        [task cancel];
+        return;
+    }
+    if (stream.remain == 0) {
+        // 要的那一段发完了，剩下的字节不用再下。
+        stream.canceledByUs = YES;
+        [task cancel];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+    didCompleteWithError:(NSError *)error {
+    YTPMRStream *stream = ytp_mr_stream_of(task);
+    if (!stream || stream.done) return;
+
+    BOOL canceled = stream.canceledByUs ||
+                    (error && error.code == NSURLErrorCancelled && !stream.buffer);
+    NSString *display = stream.display.length ? stream.display : @"?";
+
+    // 错误体 / 清单：这会儿才攒齐，整条回给播放器。
+    if (stream.buffer && !error) {
+        NSData *body = stream.buffer;
+
+        if (stream.playlist && stream.status == 200 && !stream.headOnly) {
+            NSString *text = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+            if (text.length) {
+                NSURL *base = stream.finalURL;
+                NSString *rewritten = ytp_mr_rewrite_playlist(text, base);
+                NSData *data = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
+                if (data.length) body = data;
+                __sync_fetch_and_add(&gPlaylistCount, 1);
+                int left = __sync_fetch_and_sub(&gPlaylistLogLeft, 1);
+                if (left > 0 || (gPlaylistCount % 25) == 0) {
+                    YTPLogDebugText(@"video: 清单已改写 %@ · %lu B",
+                               display, (unsigned long)body.length);
+                }
+            }
+        }
+
+        if (stream.status >= 400) {
+            __sync_fetch_and_add(&gFailCount, 1);
+            ytp_mr_note_fail([NSString stringWithFormat:@"%@ HTTP %ld",
+                              display, (long)stream.status]);
+            if (__sync_fetch_and_sub(&gFailLogLeft, 1) > 0) {
+                YTPLogText(@"video: ⚠️ 上游返回 %@ · HTTP %ld", display, (long)stream.status);
+            }
+        } else {
+            __sync_fetch_and_add(&gOKCount, 1);
+        }
+
+        if (!stream.headOnly) {
+            NSData *head = ytp_mr_head_data(stream.status, stream.contentType,
+                                            (long long)body.length, nil);
+            ytp_mr_stream_send(stream, head.bytes, head.length);
+            ytp_mr_stream_send(stream, body.bytes, body.length);
+        }
+    } else if (error && !canceled) {
+        __sync_fetch_and_add(&gFailCount, 1);
+        NSString *reason = [NSString stringWithFormat:@"%@ (code=%ld)",
+                            error.localizedDescription ?: @"请求失败", (long)error.code];
+        ytp_mr_note_fail([NSString stringWithFormat:@"%@ %@", display, reason]);
+        if (__sync_fetch_and_sub(&gFailLogLeft, 1) > 0) {
+            YTPLogText(@"video: ⚠️ 取流失败 %@ · %@", display, reason);
+        }
+        if (!stream.headerSent && !stream.headOnly) {
+            NSData *text = [reason dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+            NSData *head = ytp_mr_head_data(502, @"text/plain",
+                                            (long long)text.length, nil);
+            ytp_mr_stream_send(stream, head.bytes, head.length);
+            ytp_mr_stream_send(stream, text.bytes, text.length);
+        }
+    } else {
+        // 正常收完（或被我们要的窗口截断）
+        __sync_fetch_and_add(&gOKCount, 1);
+        int left = __sync_fetch_and_sub(&gOKLogLeft, 1);
+        if (left > 0) {
+            YTPLogDebugText(@"video: 转发 %@ · HTTP %ld · %lld B",
+                       display, (long)stream.status,
+                       stream.total > 0 ? stream.total : -1LL);
+        }
+    }
+
+    stream.done = YES;
+    if (stream.doneSem) dispatch_semaphore_signal(stream.doneSem);
+}
+
+@end
+
+static YTPMRFetchDelegate *gFetchDelegate = nil;
+// 队列和 delegate 都必须自己持有：session 的 delegateQueue 是 weak 语义，
+// 只放在局部变量里，出了函数就没了。
+static NSOperationQueue *gFetchQueue = nil;
+static pthread_mutex_t gSessionLock = PTHREAD_MUTEX_INITIALIZER;
+static NSURLSession *gSession = nil;
+static NSString *gSessionKey = nil;
 
 /// 专门给媒体转发用的 session。
 ///
@@ -190,10 +571,6 @@ static BOOL ytp_mr_send_response(int fd, NSInteger status, NSString *contentType
 /// 真的走用户的代理（SOCKS5 / HTTP），而不是从本机直连。
 /// 代理参数变了要重建，否则这个 session 会一直用建它时那份字典 ——
 /// 和 NSURLSession 的固有行为一致。
-static pthread_mutex_t gSessionLock = PTHREAD_MUTEX_INITIALIZER;
-static NSURLSession *gSession = nil;
-static NSString *gSessionKey = nil;
-
 static NSURLSession *ytp_mr_session(void) {
     NSDictionary *proxy = YTPSessionProxyDictionaryIgnoringScope();
     if (!proxy) return nil;
@@ -205,91 +582,33 @@ static NSURLSession *ytp_mr_session(void) {
         pthread_mutex_unlock(&gSessionLock);
         return session;
     }
+
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
     [config setConnectionProxyDictionary:proxy];
     config.requestCachePolicy = NSURLRequestReloadIgnoringLocalAndRemoteCacheData;
     config.URLCache = nil;
     config.timeoutIntervalForRequest = 30.0;
-    config.timeoutIntervalForResource = 120.0;
+    config.timeoutIntervalForResource = 3600.0;   // 长视频可以一直挂着
     config.HTTPMaximumConnectionsPerHost = 8;
-    gSession = [NSURLSession sessionWithConfiguration:config];
+
+    if (!gFetchDelegate) gFetchDelegate = [[YTPMRFetchDelegate alloc] init];
+    // 必须是并发队列：delegate 回调里会直接往 socket 写，
+    // 播放器一时不读就会阻塞在那里。传 nil 拿到的是**串行**队列，
+    // 一条流卡住会连带冻住其它所有流（表现是整片卡死）。
+    if (!gFetchQueue) {
+        gFetchQueue = [[NSOperationQueue alloc] init];
+        gFetchQueue.maxConcurrentOperationCount = (NSInteger)kYTPMRMaxClients;
+    }
+    gSession = [NSURLSession sessionWithConfiguration:config
+                                             delegate:gFetchDelegate
+                                        delegateQueue:gFetchQueue];
     gSessionKey = [key copy];
     NSURLSession *session = gSession;
     pthread_mutex_unlock(&gSessionLock);
 
-    YTPLogLine("video: 取流会话已建立（代理 %@）",
+    YTPLogText(@"video: 取流会话已建立（代理 %@）",
                proxy[@"SOCKSProxy"] ?: proxy[@"HTTPSProxy"] ?: @"?");
     return session;
-}
-
-static YTPMRFetchResult *ytp_mr_fetch(NSURL *url, NSString *range, BOOL headOnly) {
-    YTPMRFetchResult *result = [[YTPMRFetchResult alloc] init];
-    result.expectedLength = -1;
-
-    NSURLSession *session = ytp_mr_session();
-    if (!session) {
-        result.status = 502;
-        result.error = @"代理未启用，转发不可用";
-        return result;
-    }
-
-    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-    __block NSData *body = nil;
-    __block NSURLResponse *response = nil;
-    __block NSError *error = nil;
-
-    NSMutableURLRequest *request =
-        [NSMutableURLRequest requestWithURL:url
-                                cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData
-                            timeoutInterval:30.0];
-    request.HTTPMethod = headOnly ? @"HEAD" : @"GET";
-    // 上游压缩会让 Content-Length / Range 语义全部对不上，明确要原样字节。
-    [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
-    [request setValue:@"*/*" forHTTPHeaderField:@"Accept"];
-    if (range.length) [request setValue:range forHTTPHeaderField:@"Range"];
-
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            body = data;
-            response = resp;
-            error = err;
-            dispatch_semaphore_signal(semaphore);
-        }];
-    [task resume];
-
-    if (dispatch_semaphore_wait(semaphore,
-            dispatch_time(DISPATCH_TIME_NOW, kYTPMRSemaphoreTimeout)) != 0) {
-        [task cancel];
-        result.status = 504;
-        result.error = @"上游请求超时";
-        return result;
-    }
-    if (error) {
-        result.status = 502;
-        result.error = [NSString stringWithFormat:@"%@ (code=%ld)",
-                        error.localizedDescription ?: @"请求失败", (long)error.code];
-        return result;
-    }
-
-    NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]]
-        ? (NSHTTPURLResponse *)response : nil;
-    result.status       = http ? http.statusCode : 200;
-    result.contentType  = ytp_mr_header(http, @"Content-Type");
-    result.contentRange = ytp_mr_header(http, @"Content-Range");
-    result.body         = body ?: [NSData data];
-
-    long long declared = [ytp_mr_header(http, @"Content-Length") longLongValue];
-    if (declared > 0) result.expectedLength = declared;
-
-    // 上游忽略 Range、开始回整个文件时，直接把整个文件读进堆就是内存杀。
-    if (result.body.length > kYTPMRMaxBodyBytes) {
-        NSUInteger oversize = result.body.length;
-        result.status = 502;
-        result.body = [NSData data];
-        result.error = [NSString stringWithFormat:@"响应体 %lu B 超过上限 %lu B（上游忽略了 Range）",
-                        (unsigned long)oversize, (unsigned long)kYTPMRMaxBodyBytes];
-    }
-    return result;
 }
 
 #pragma mark - Range
@@ -314,33 +633,6 @@ static BOOL ytp_mr_parse_range(NSString *header, long long *start, long long *en
     *start = [a longLongValue];
     *end = b.length ? [b longLongValue] : -1;
     return YES;
-}
-
-/// 上游回了 200 带整个文件：自己切出请求的那一段，
-/// 既满足播放器的 Range 语义，也把内存压在切片大小上。
-static NSData *ytp_mr_apply_range(NSData *body, NSString *rangeHeader,
-                                  NSInteger *statusIO, NSString **contentRangeOut) {
-    long long start = 0, end = -1;
-    if (!ytp_mr_parse_range(rangeHeader, &start, &end)) return body;
-    long long length = (long long)body.length;
-    if (start < 0) {                        // 末尾 N 字节
-        long long want = -start;
-        if (want <= 0 || want > length) want = length;
-        start = length - want;
-        end = length - 1;
-    }
-    if (end < 0 || end >= length) end = length - 1;
-    if (start >= length || start < 0) {
-        *statusIO = 416;
-        return [NSData data];
-    }
-    NSRange slice = NSMakeRange((NSUInteger)start, (NSUInteger)(end - start + 1));
-    *statusIO = 206;
-    if (contentRangeOut) {
-        *contentRangeOut = [NSString stringWithFormat:@"bytes %lld-%lld/%lld",
-                            start, end, length];
-    }
-    return [body subdataWithRange:slice];
 }
 
 #pragma mark - 清单改写
@@ -447,87 +739,83 @@ static void ytp_mr_serve_one(int fd, NSString *requestLine,
     }
 
     __sync_fetch_and_add(&gServeCount, 1);
-    NSString *range = headers[@"range"];
 
-    // 清单（m3u8）一定要完整的一份：如果让它跟着 Range 走，上游回 206 时
+    NSString *range = headers[@"range"];
+    NSString *pathLower = origin.path.lowercaseString;
+    BOOL playlistHint = [pathLower hasSuffix:@".m3u8"] || [pathLower hasSuffix:@".m3u"];
+    // 清单一定要完整的一份：如果让它跟着 Range 走，上游回 206 时
     // 我们拿到的就是被切过的一段，改写分片地址那一步直接失效，
     // 播放器随后会去直连原始分片 —— 又回到「只有视频不行」。
-    // 清单只有几 KB，忽略 Range 的代价可以忽略。
-    NSString *pathLower = origin.path.lowercaseString;
-    BOOL looksLikePlaylist = [pathLower hasSuffix:@".m3u8"] || [pathLower hasSuffix:@".m3u"];
-    if (looksLikePlaylist) range = nil;
+    if (playlistHint) range = nil;
 
-    int budget = __sync_fetch_and_sub(&gServeLogLeft, 1);
-    if (budget > 0) {
-        YTPLogLine("video: 本地服务 %@ %@%@ · %@",
+    if (__sync_fetch_and_sub(&gServeLogLeft, 1) > 0) {
+        YTPLogDebugText(@"video: 本地服务 %@ %@%@ · %@",
                    method, origin.host ?: @"?", origin.path ?: @"",
                    range.length ? range : @"（无 Range）");
     }
 
-    @autoreleasepool {
-        YTPMRFetchResult *result = ytp_mr_fetch(origin, range, headOnly);
-        NSString *hostPath = [NSString stringWithFormat:@"%@%@",
-                              origin.host ?: @"?", origin.path ?: @""];
-
-        if (result.error) {
-            __sync_fetch_and_add(&gFailCount, 1);
-            ytp_mr_note_fail([NSString stringWithFormat:@"%@ %@", hostPath, result.error]);
-            if (__sync_fetch_and_sub(&gFailLogLeft, 1) > 0) {
-                YTPLogLine("video: ⚠️ 取流失败 %@ · %@", hostPath, result.error);
-            }
-            NSData *text = [result.error dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
-            ytp_mr_send_response(fd, result.status ?: 502, @"text/plain", nil, text,
-                                 (long long)text.length, headOnly);
-            return;
-        }
-
-        NSInteger status = result.status;
-        NSString *contentType = result.contentType;
-        NSString *contentRange = result.contentRange;
-        NSData *body = result.body;
-
-        if (status >= 400) {
-            __sync_fetch_and_add(&gFailCount, 1);
-            ytp_mr_note_fail([NSString stringWithFormat:@"%@ HTTP %ld", hostPath, (long)status]);
-            if (__sync_fetch_and_sub(&gFailLogLeft, 1) > 0) {
-                YTPLogLine("video: ⚠️ 上游返回 %@ · HTTP %ld", hostPath, (long)status);
-            }
-            ytp_mr_send_response(fd, status, contentType, nil, body, -1, headOnly);
-            return;
-        }
-
-        NSString *path = origin.path.lowercaseString;
-        BOOL playlist = (contentType &&
-            [contentType rangeOfString:@"mpegurl" options:NSCaseInsensitiveSearch].location != NSNotFound)
-            || [path hasSuffix:@".m3u8"] || [path hasSuffix:@".m3u"];
-
-        if (playlist && status == 200 && !headOnly) {
-            NSString *text = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
-            if (text.length) {
-                NSString *rewritten = ytp_mr_rewrite_playlist(text, origin);
-                NSData *data = [rewritten dataUsingEncoding:NSUTF8StringEncoding];
-                if (data.length) body = data;
-                contentType = @"application/vnd.apple.mpegurl";
-                __sync_fetch_and_add(&gPlaylistCount, 1);
-                YTPLogLine("video: 清单已改写 %@ · %lu B",
-                           hostPath, (unsigned long)body.length);
-            }
-        } else if (range.length && status == 200) {
-            // 上游忽略了 Range，自己切。
-            body = ytp_mr_apply_range(body, range, &status, &contentRange);
-        }
-
-        if (contentRange.length && status != 206) contentRange = nil;
-
-        __sync_fetch_and_add(&gOKCount, 1);
-        if (__sync_fetch_and_sub(&gOKLogLeft, 1) > 0) {
-            YTPLogLine("video: 转发 %@ · HTTP %ld · %lu B",
-                       hostPath, (long)status, (unsigned long)body.length);
-        }
-
-        ytp_mr_send_response(fd, status, contentType, contentRange, body,
-                             headOnly ? result.expectedLength : -1, headOnly);
+    NSURLSession *session = ytp_mr_session();
+    if (!session) {
+        NSData *text = [@"代理未启用，转发不可用" dataUsingEncoding:NSUTF8StringEncoding];
+        ytp_mr_send_response(fd, 502, @"text/plain", nil, text, (long long)text.length, headOnly);
+        __sync_fetch_and_add(&gFailCount, 1);
+        return;
     }
+
+    NSMutableURLRequest *request =
+        [NSMutableURLRequest requestWithURL:origin
+                                cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData
+                            timeoutInterval:30.0];
+    request.HTTPMethod = headOnly ? @"HEAD" : @"GET";
+    // 上游压缩会让 Content-Length / Range 语义全部对不上，明确要原样字节。
+    [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
+    [request setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+    if (range.length) [request setValue:range forHTTPHeaderField:@"Range"];
+
+    YTPMRStream *stream = [[YTPMRStream alloc] init];
+    stream.fd = fd;
+    stream.range = range;
+    stream.headOnly = headOnly;
+    stream.playlist = playlistHint;
+    stream.finalURL = origin;
+    stream.display = [NSString stringWithFormat:@"%@%@", origin.host ?: @"?", origin.path ?: @""];
+    stream.doneSem = dispatch_semaphore_create(0);
+    stream.lastActivity = ytp_mr_now_ns();
+
+    @autoreleasepool {
+        stream.task = [session dataTaskWithRequest:request];
+        if (!stream.task) {
+            NSData *text = [@"看不到响应" dataUsingEncoding:NSUTF8StringEncoding];
+            ytp_mr_send_response(fd, 502, @"text/plain", nil, text, (long long)text.length, headOnly);
+            __sync_fetch_and_add(&gFailCount, 1);
+            return;
+        }
+
+        pthread_mutex_lock(&gStreamLock);
+        if (!gStreams) gStreams = [NSMutableDictionary dictionaryWithCapacity:8];
+        gStreams[@(stream.task.taskIdentifier)] = stream;
+        pthread_mutex_unlock(&gStreamLock);
+
+        [stream.task resume];
+
+        // 这条线程本来就是「一个连接一个线程」，在这里等结果不占额外资源；
+        // 但必须带闲置闸：取到一半没人再读的流不能把并发名额焊死。
+        for (;;) {
+            if (dispatch_semaphore_wait(stream.doneSem,
+                    dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) == 0) {
+                break;
+            }
+            if (ytp_mr_now_ns() - stream.lastActivity > kYTPMRIdleCancelNs) {
+                stream.canceledByUs = YES;
+                [stream.task cancel];
+                dispatch_semaphore_wait(stream.doneSem,
+                    dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC));
+                break;
+            }
+        }
+    }
+
+    ytp_mr_stream_detach(stream);
 }
 
 #pragma mark - 连接与监听
@@ -702,40 +990,100 @@ static BOOL ytp_mr_ensure_started(void) {
 
 #pragma mark - 改写判定
 
-/// 只改「确实是视频」的地址。
-///
-/// 早期把进程内所有 http(s) AVURLAsset 都改写，结果 App 里任何检查
-/// asset.URL 的代码都拿到意料之外的地址 —— 这是「开了视频开关就闪退」
-/// 的直接原因。把爆炸半径收窄到已知媒体 CDN 与媒体后缀，这类闪退就没了。
-static BOOL ytp_mr_host_is_media(NSString *host) {
-    NSString *h = host.lowercaseString;
-    if (!h.length) return NO;
-    if ([h isEqualToString:@"video.twimg.com"]) return YES;
-    if ([h hasSuffix:@".twimg.com"])          return YES;
-    if ([h hasSuffix:@"googlevideo.com"])     return YES;
-    if ([h hasSuffix:@"ytimg.com"])           return YES;
-    if ([h hasSuffix:@"fbcdn.net"])           return YES;
-    if ([h hasSuffix:@"cdninstagram.com"])    return YES;
-    if ([h hasSuffix:@"tiktokcdn.com"])       return YES;
-    if ([h hasSuffix:@"tiktokcdn-us.com"])    return YES;
-    if ([h hasSuffix:@"byteoversea.com"])     return YES;
-    if ([h hasSuffix:@"ibytedtos.com"])       return YES;
-    if ([h hasSuffix:@"akamaihd.net"])        return YES;
-    if ([h hasSuffix:@"ttvnw.net"])           return YES;
-    return NO;
-}
+/*
+ * 判定分四档，从「最不容易误伤」往「最激进」排：
+ *
+ *   ① 媒体后缀    .m3u8 / .mp4 / .ts …     命中率最高、误伤几乎为零；
+ *   ② 已知媒体 CDN twimg / googlevideo …     很多 CDN 的地址根本没有后缀；
+ *   ③ 路径线索    /video/ · hls · mime=video…
+ *   ④ 全量改写    （配置项，默认关）          给地址完全无特征的 App 兜底。
+ *
+ * 为什么要门槛：早期把进程内所有 http(s) AVURLAsset 都改写，结果 App 里
+ * 任何检查 asset.URL 的代码都拿到意料之外的地址 —— 这是「一开视频转发
+ * 就闪退」的直接原因。先把爆炸半径收窄，再让用户按 App 一档一档放开。
+ */
 
+/// 媒体后缀。含音频：有的 App 用 AVPlayer 放音频，同样走这条路。
 static BOOL ytp_mr_path_looks_media(NSString *path) {
     NSString *p = path.lowercaseString;
     if (!p.length) return NO;
     static NSArray<NSString *> *exts = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        exts = @[ @".m3u8", @".m3u", @".mpd", @".mp4", @".m4s", @".m4v",
-                  @".ts", @".mov", @".webm" ];
+        exts = @[ // 流 / 容器
+                  @".m3u8", @".m3u", @".mpd", @".ism", @".ismv", @".m4f",
+                  // 视频
+                  @".mp4", @".m4s", @".m4v", @".ts", @".mov", @".webm",
+                  @".mkv", @".avi", @".flv", @".f4v", @".3gp", @".mpg", @".mpeg",
+                  // 音频
+                  @".m4a", @".mp3", @".aac", @".opus", @".ogg", @".flac", @".wav" ];
     });
     for (NSString *ext in exts) {
         if ([p hasSuffix:ext]) return YES;
+    }
+    return NO;
+}
+
+/// 已知的媒体 CDN。都是「地址里可能没有后缀」的那种，靠后缀认不出来。
+static BOOL ytp_mr_host_is_media_cdn(NSString *host) {
+    NSString *h = host.lowercaseString;
+    if (!h.length) return NO;
+    static NSArray<NSString *> *suffixes = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        suffixes = @[ @"twimg.com", @"googlevideo.com", @"ytimg.com", @"ggpht.com",
+                      @"fbcdn.net", @"cdninstagram.com", @"tiktokcdn.com",
+                      @"tiktokcdn-us.com", @"tiktokv.com", @"byteoversea.com",
+                      @"ibytedtos.com", @"akamaihd.net", @"ttvnw.net",
+                      @"cloudfront.net", @"fastly.net", @"akamaized.net",
+                      @"kxcdn.com", @"bcbolthbac9cdn.com", @"cdn.jwplayer.com" ];
+    });
+    for (NSString *suffix in suffixes) {
+        if ([h isEqualToString:suffix] || [h hasSuffix:[@"." stringByAppendingString:suffix]]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// 地址里的媒体线索（路径 + 查询串）。用于既没后缀也不在 CDN 名单里的地址。
+static BOOL ytp_mr_url_has_media_hint(NSURL *url) {
+    NSString *text = [NSString stringWithFormat:@"%@?%@",
+                      (url.path ?: @"").lowercaseString,
+                      (url.query ?: @"").lowercaseString];
+    if (!text.length) return NO;
+    static NSArray<NSString *> *hints = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        hints = @[ @"videoplayback", @"/video/", @"/videos/", @"/stream/",
+                   @"/hls/", @"/dash/", @"mime=video", @"mime=audio",
+                   @"format=m3u8", @"format=mp4", @"playlist.m3u8" ];
+    });
+    for (NSString *hint in hints) {
+        if ([text rangeOfString:hint].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+/// 本机 / 局域网地址。这类地址走代理多半到不了（代理在远端），直连才对。
+/// 也顺带挡住「127.0.0.1 自己的监听端口」，避免套娃。
+static BOOL ytp_mr_is_private_host(NSString *host) {
+    NSString *h = host.lowercaseString;
+    if (!h.length) return YES;
+    if ([h isEqualToString:@"localhost"] || [h isEqualToString:@"::1"] ||
+        [h hasSuffix:@".local"] || [h hasSuffix:@".lan"] ||
+        [h hasSuffix:@".internal"] || [h hasSuffix:@".home.arpa"]) {
+        return YES;
+    }
+    NSArray<NSString *> *parts = [h componentsSeparatedByString:@"."];
+    if (parts.count == 4) {
+        int a = parts[0].intValue;
+        int b = parts[1].intValue;
+        if (a == 127 || a == 10) return YES;
+        if (a == 172 && b >= 16 && b <= 31) return YES;
+        if (a == 192 && b == 168) return YES;
+        if (a == 169 && b == 254) return YES;
+        if (a == 0) return YES;
     }
     return NO;
 }
@@ -759,21 +1107,25 @@ static NSURL *ytp_mr_maybe_wrap(NSURL *url, const char *where) {
     NSString *scheme = url.scheme.lowercaseString;
     if (!([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"])) return nil;
     if (ytp_mr_is_local_url(url)) return nil;          // 不要套娃
+    if (ytp_mr_is_private_host(url.host)) return nil;  // 内网直连更合理
 
-    BOOL matches = ytp_mr_host_is_media(url.host) || ytp_mr_path_looks_media(url.path);
+    BOOL matches = ytp_mr_path_looks_media(url.path)
+                || ytp_mr_host_is_media_cdn(url.host)
+                || ytp_mr_url_has_media_hint(url);
+    if (!matches && cfg.videoRelayAll) matches = YES;  // 用户显式要求全量
     if (!matches) return nil;
 
     NSURL *wrapped = YTPMediaRelayWrapURL(url);
     if (!wrapped) {
         if (__sync_fetch_and_sub(&gRewriteLogLeft, 1) > 0) {
-            YTPLogLine("video: ⚠️ 本地服务不可用，%@ 仍走直连", url.host ?: @"?");
+            YTPLogText(@"video: ⚠️ 本地服务不可用，%@ 仍走直连", url.host ?: @"?");
         }
         return nil;
     }
 
     __sync_fetch_and_add(&gRewriteCount, 1);
     if (__sync_fetch_and_sub(&gRewriteLogLeft, 1) > 0) {
-        YTPLogLine("video: 改写 %s → 127.0.0.1:%u · %@%@",
+        YTPLogDebugText(@"video: 改写 %s → 127.0.0.1:%u · %@%@",
                    where, (unsigned)gPort, url.host ?: @"?", url.path ?: @"");
     }
     return wrapped;
@@ -924,8 +1276,8 @@ NSURL *YTPMediaRelayWrapURL(NSURL *origin) {
     // 截断的 URL 去请求。
     if (token.length > 3000) {
         if (__sync_fetch_and_sub(&gRewriteLogLeft, 1) > 0) {
-            YTPLogLine("video: 地址过长（%lu 字符），跳过改写 %@",
-                       (unsigned long)token.length, origin.host ?: @"?");
+            YTPLogDebug(@"video: 地址过长（%lu 字符），跳过改写 %s",
+                       (unsigned long)token.length, origin.host.UTF8String ?: "?");
         }
         return nil;
     }

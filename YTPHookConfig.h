@@ -32,6 +32,9 @@ typedef struct {
     int      enabled;    ///< 代理开关
     int      blockQUIC;  ///< 是否拒掉 UDP 443
     int      videoRelay; ///< 视频转发（改写 AVURLAsset 的媒体地址）
+    int      videoRelayAll;  ///< 视频转发激进档：地址无特征也改写
+    int      verboseLog;     ///< 详细日志
+    int      launchNotice;   ///< 启动提示
     int      scope;      ///< 见 YTP_SCOPE_*
     int      type;       ///< YTPProxyType
     uint16_t port;

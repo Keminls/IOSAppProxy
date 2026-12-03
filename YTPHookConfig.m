@@ -4,6 +4,7 @@
 
 #import "YTPHookConfig.h"
 #import "YTProxyConfig.h"
+#import "YTPLog.h"
 
 #include <pthread.h>
 #include <string.h>
@@ -28,6 +29,9 @@ void YTPHookConfigPublish(void) {
     snap.enabled   = cfg.enabled ? 1 : 0;
     snap.blockQUIC = cfg.blockQUIC ? 1 : 0;
     snap.videoRelay = cfg.videoRelay ? 1 : 0;
+    snap.videoRelayAll = cfg.videoRelayAll ? 1 : 0;
+    snap.verboseLog = cfg.verboseLog ? 1 : 0;
+    snap.launchNotice = cfg.launchNotice ? 1 : 0;
     snap.scope     = (int)cfg.hookScope;
     snap.type      = (int)cfg.proxyType;
     snap.port      = cfg.port;
@@ -38,6 +42,10 @@ void YTPHookConfigPublish(void) {
     pthread_mutex_lock(&gSnapshotLock);
     memcpy(&gSnapshot, &snap, sizeof(gSnapshot));
     pthread_mutex_unlock(&gSnapshotLock);
+
+    // 日志等级跟着配置走：每次 publish（启动 / 保存设置 / 回前台）都同步一次，
+    // 用户不必重启 App 才能让「详细日志」生效。
+    YTPLogSetVerbose(snap.verboseLog);
 }
 
 void YTPHookConfigSnapshot(ytp_hook_config *out) {

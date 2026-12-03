@@ -33,11 +33,13 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         // 默认开启 + 默认填的那个内网 IP 连不上，等于把 App 的每条连接都拖 3 秒，
         // 启动阶段很容易被看门狗判定无响应直接杀掉（表现就是「打开就闪退」）。
         _enabled            = NO;
-        _blockQUIC          = YES;
-        // 默认开启：它是「视频能不能播」的唯一开关，交给用户自己找太不友好。
-        // 风险面已经收窄（只改白名单里的媒体地址，改写失败一律退回原地址），
-        // 真出问题在设置界面一键关掉即可，不用换 dylib。
-        _videoRelay         = YES;
+        // 三个会影响网络的开关一律默认关闭：注入之后第一件事必须是「和没装一样」。
+        // 用户明确打开之前，任何一条连接都不该被我们改写。
+        _blockQUIC          = NO;
+        _videoRelay         = NO;
+        _videoRelayAll      = NO;
+        _verboseLog         = NO;
+        _launchNotice       = YES;
         _proxyType          = YTPProxyTypeSOCKS5;
         _hookScope          = YTP_SCOPE_ALL;
     }
@@ -62,8 +64,11 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         if (dict[@"password"])           _password           = [dict[@"password"] description];
         if (dict[@"enabled"])            _enabled            = [dict[@"enabled"] boolValue];
         if (dict[@"blockQUIC"])          _blockQUIC          = [dict[@"blockQUIC"] boolValue];
-        // 老版本没有这个键：缺省按「开」处理，升级后视频功能直接可用。
-        _videoRelay = dict[@"videoRelay"] ? [dict[@"videoRelay"] boolValue] : YES;
+        // 缺省一律按「关」：老配置升级上来时，没写过的键不能悄悄变成开。
+        _videoRelay    = dict[@"videoRelay"]    ? [dict[@"videoRelay"] boolValue]    : NO;
+        _videoRelayAll = dict[@"videoRelayAll"] ? [dict[@"videoRelayAll"] boolValue] : NO;
+        _verboseLog    = dict[@"verboseLog"]    ? [dict[@"verboseLog"] boolValue]    : NO;
+        _launchNotice  = dict[@"launchNotice"]  ? [dict[@"launchNotice"] boolValue]  : YES;
         if (dict[@"proxyType"])          _proxyType          = [dict[@"proxyType"] integerValue];
         if (_proxyType != YTPProxyTypeSOCKS5 && _proxyType != YTPProxyTypeHTTP) _proxyType = YTPProxyTypeSOCKS5;
         if (dict[@"hookScope"])          _hookScope          = [dict[@"hookScope"] integerValue];
@@ -81,6 +86,9 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
                   @"enabled":            @(_enabled),
                   @"blockQUIC":          @(_blockQUIC),
                   @"videoRelay":         @(_videoRelay),
+                  @"videoRelayAll":      @(_videoRelayAll),
+                  @"verboseLog":         @(_verboseLog),
+                  @"launchNotice":       @(_launchNotice),
                   @"proxyType":          @(_proxyType),
                   @"hookScope":          @(_hookScope) };
     }
@@ -98,8 +106,11 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
         _username           = @"";
         _password           = @"";
         _enabled            = NO;   // 默认状态是「关闭」，恢复默认自然也是关闭
-        _blockQUIC          = YES;
-        _videoRelay         = YES;
+        _blockQUIC          = NO;
+        _videoRelay         = NO;
+        _videoRelayAll      = NO;
+        _verboseLog         = NO;
+        _launchNotice       = YES;
         _proxyType          = YTPProxyTypeSOCKS5;
         _hookScope          = YTP_SCOPE_ALL;
     }

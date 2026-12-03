@@ -34,7 +34,9 @@ static void YTPSessionApply(NSURLSessionConfiguration *config, const char *where
     [config setConnectionProxyDictionary:d];
 
     int n = __sync_fetch_and_add(&gSessionApplyCount, 1);
-    if (n < 6 || (n % 50) == 0) {
+    // 平时只记前 3 次（足够证明这一层在工作），详细日志打开才逐条记：
+    // 一屏刷新能调用上百次，每行都要 fflush，全部落盘会明显拖慢滚动。
+    if (YTPLogVerbose() || n < 3) {
         YTPLogLine("session: %s 注入代理字典（第 %d 次，%s %s:%u）",
                    where, n + 1,
                    d[@"SOCKSEnable"] ? "socks5" : "http",

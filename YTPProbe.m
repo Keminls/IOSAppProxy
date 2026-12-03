@@ -29,11 +29,12 @@
 #include <string.h>
 #include <sys/qos.h>
 
-// 疑似出问题的目标（X 的 API）与已知正常目标（YouTube）。
-// 只发 CONNECT、不发任何应用层数据，对服务器无副作用。
-#define YTP_PROBE_HOST_BAD   "api.x.com"
+// 并发探测的两个目标：都是中性的连通性端点（只做 TLS 握手，不发应用层数据），
+// 不绑任何具体 App。两条的差异比绝对值更有信息量：
+// 只有一条慢，说明慢在上游按域名选路，不在我们这层。
+#define YTP_PROBE_HOST_BAD   "cp.cloudflare.com"
 #define YTP_PROBE_PORT_BAD   443
-#define YTP_PROBE_HOST_GOOD  "www.youtube.com"
+#define YTP_PROBE_HOST_GOOD  "www.gstatic.com"
 #define YTP_PROBE_PORT_GOOD  443
 
 // 单条探测超时。给到 15 秒：既是「60 秒卡顿」的采样窗口下限，
@@ -159,6 +160,7 @@ typedef struct {
     double ttfbMs;
     char   err[160];
     char   proto[16];
+    char   body[512];   // 前 511 字节，用来解析 trace 这类纯文本接口
 } ytp_http_result;
 
 @interface YTPProbeHTTPDelegate : NSObject <NSURLSessionTaskDelegate>
@@ -197,6 +199,7 @@ static void ytp_http_get(NSString *url, NSDictionary *proxy,
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NSInteger status = 0;
     __block NSError  *gerr   = nil;
+    __block NSData   *payload = nil;
 
     NSURLRequest *req = [NSURLRequest requestWithURL:[NSURL URLWithString:url]
                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
@@ -208,6 +211,7 @@ static void ytp_http_get(NSString *url, NSDictionary *proxy,
         if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
             status = [(NSHTTPURLResponse *)resp statusCode];
         }
+        payload = data;
         gerr = e;
         dispatch_semaphore_signal(sem);
     }] resume];
@@ -226,6 +230,11 @@ static void ytp_http_get(NSString *url, NSDictionary *proxy,
     } else {
         out->ok = 1;
         out->status = (int)status;
+        if (payload.length > 0) {
+            NSUInteger n = MIN(payload.length, sizeof(out->body) - 1);
+            memcpy(out->body, payload.bytes, n);
+            out->body[n] = '\0';
+        }
     }
 
     NSURLSessionTaskTransactionMetrics *tm = del.metrics.transactionMetrics.lastObject;
@@ -267,7 +276,40 @@ static void ytp_http_report(const char *label, const char *url, const ytp_http_r
     }
 }
 
+/// 从 Cloudflare 的 trace 纯文本里抠出「出口 IP · 地区 · 节点」。
+/// 格式是每行 k=v：ip=1.2.3.4 / loc=JP / colo=NRT。
+static NSString *ytp_exit_summary(const char *body) {
+    if (!body || !body[0]) return @"（未取到出口信息）";
+
+    NSString *text = [NSString stringWithUTF8String:body];
+    if (!text.length) return @"（未取到出口信息）";
+
+    NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithCapacity:4];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSRange eq = [line rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *key = [line substringToIndex:eq.location];
+        NSString *value = [[line substringFromIndex:eq.location + 1]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (key.length && value.length) fields[key] = value;
+    }
+
+    NSString *ip    = fields[@"ip"];
+    NSString *loc   = fields[@"loc"];
+    NSString *colo  = fields[@"colo"];
+    if (!ip.length) return @"（未取到出口信息）";
+
+    NSMutableArray *bits = [NSMutableArray array];
+    [bits addObject:ip];
+    if (loc.length) [bits addObject:loc];
+    if (colo.length) [bits addObject:colo];
+    return [bits componentsJoinedByString:@" · "];
+}
+
 /// 启动 3 秒后自动跑一次：把「代理到底生不生效」变成一条明确的结论。
+///
+/// 两个端点都是中性的连通性检查（generate_204，几十字节），不绑任何具体 App；
+/// 任意 App 走的都是同一条 CFNetwork 路径，所以这条结论对所有 App 都成立。
 static void ytp_quick_self_test(void) {
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
@@ -281,31 +323,62 @@ static void ytp_quick_self_test(void) {
                cfg.host, (unsigned int)cfg.port,
                cfg.scope > YTP_SCOPE_OFF ? "参与注入" : "关闭（仅测试配置）");
 
-    ytp_http_result yt, xx;
-    ytp_http_get(@"https://www.youtube.com/generate_204", d, 12.0, &yt);
-    ytp_http_report("基线", "www.youtube.com", &yt);
+    ytp_http_result base, second, trace;
+    ytp_http_get(@"https://cp.cloudflare.com/generate_204", d, 12.0, &base);
+    ytp_http_report("基线", "cp.cloudflare.com", &base);
 
-    ytp_http_get(@"https://x.com/robots.txt", d, 12.0, &xx);
-    ytp_http_report("疑似", "x.com", &xx);
+    ytp_http_get(@"https://www.gstatic.com/generate_204", d, 12.0, &second);
+    ytp_http_report("对照", "www.gstatic.com", &second);
+
+    ytp_http_get(@"https://www.cloudflare.com/cdn-cgi/trace", d, 12.0, &trace);
+    if (trace.ok) {
+        YTPLogLine("self: 出口信息 %s（%.0f ms）",
+                   ytp_exit_summary(trace.body).UTF8String, trace.totalMs);
+    }
 
     NSString *msg;
-    if (yt.ok && xx.ok) {
-        msg = [NSString stringWithFormat:@"✅ 代理自检通过 · YouTube %.0f ms · x.com %.0f ms",
-               yt.totalMs, xx.totalMs];
-    } else if (yt.ok && !xx.ok) {
-        msg = [NSString stringWithFormat:@"⚠️ YouTube 通（%.0f ms），x.com 失败：%s",
-               yt.totalMs, xx.err];
-    } else if (!yt.ok) {
-        msg = [NSString stringWithFormat:@"❌ 代理不通：%s\n核对协议与端口（HTTP 7890 / SOCKS5 7891）",
-               yt.err];
+    if (base.ok && second.ok) {
+        msg = [NSString stringWithFormat:@"✅ 代理可用 · 出口 %@ · 往返 %.0f ms",
+               ytp_exit_summary(trace.body), base.totalMs];
+    } else if (base.ok) {
+        msg = [NSString stringWithFormat:
+               @"⚠️ 部分站点不通（%.0f ms 通，另一条失败：%s）\n可能是上游按域名选路",
+               base.totalMs, second.err];
     } else {
-        msg = @"代理自检结果异常（看日志）";
+        msg = [NSString stringWithFormat:
+               @"❌ 代理不通：%s\n核对协议与端口（HTTP 一般 7890 / SOCKS5 一般 7891）",
+               base.err];
     }
 
     YTPLogLine("self: 结论 %s", msg.UTF8String);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         YTPShowNotice(msg);
+    });
+}
+
+void YTPProbeFetchExitInfo(void (^completion)(NSString *summary)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            NSDictionary *d = YTPSessionProxyDictionaryIgnoringScope();
+            ytp_http_result r;
+            ytp_http_get(@"https://www.cloudflare.com/cdn-cgi/trace", d, 10.0, &r);
+
+            NSString *text;
+            if (r.ok) {
+                text = [NSString stringWithFormat:
+                        @"出口 %@ · 往返 %.0f ms（DNS %.0f / 连接 %.0f / TLS %.0f / 首包 %.0f）proto=%s",
+                        ytp_exit_summary(r.body), r.totalMs, r.dnsMs, r.connMs, r.tlsMs, r.ttfbMs,
+                        r.proto];
+            } else {
+                text = [NSString stringWithFormat:@"测速失败：%s", r.err];
+            }
+
+            YTPLogLine("speed: %s", text.UTF8String);
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(text); });
+            }
+        }
     });
 }
 
@@ -391,8 +464,8 @@ static void ytp_probe_step(int step) {
         } else if (step >= 2 && lp == 0 && !sSaidNo) {
             sSaidNo = 1;
             YTPLogLine("sysproxy: ⚠️ 系统代理被查询 %d 次，但监听端口 0 连接 —— "
-                       "本进程没采纳我们给的系统代理（或媒体加载在 mediaplaybackd 里），"
-                       "进程内这条路走不通", q);
+                       "本 App 没有采纳我们给的系统代理（很多 App 如此，"
+                       "视频走的是 AVURLAsset 转发层，不受影响）", q);
         }
     }
 
@@ -401,8 +474,8 @@ static void ytp_probe_step(int step) {
     if (step == 1) {
         int hits = YTPConnectHitCount();
         if (hits == 0) {
-            YTPLogLine("stat: ⚠️ 启动 20 秒内 connect 命中 0 次 —— 本进程流量完全不走"
-                       " connect hook，代理只依赖会话层字典（这是 X 的正常形态，不是故障）");
+            YTPLogLine("stat: connect 命中 0 次 —— 本进程流量不走 connect hook，代理靠会话层\n"
+                       "      字典生效（很多 App 都这样，不是故障）");
         } else {
             YTPLogLine("stat: connect 命中 %d 次，低层 hook 参与了转发", hits);
         }
@@ -417,7 +490,8 @@ static void ytp_probe_step(int step) {
             YTPLogLine("stat: 视频转发 · AVURLAsset 入口 0 次 —— 还没播放过视频，"
                        "或媒体加载不在本进程");
         } else if (rewrite == 0) {
-            YTPLogLine("stat: 视频转发 · 入口 %d 次但改写 0 —— 域名/后缀不在白名单", entry);
+            YTPLogLine("stat: 视频转发 · 入口 %d 次但改写 0 —— 地址没被判定成媒体"
+                       "（可试「全量改写视频地址」）", entry);
         } else if (serve == 0) {
             YTPLogLine("stat: 视频转发 · 改写 %d 次但本地服务 0 请求 —— 播放器没来取，"
                        "多为 ATS 拦了 http://127.0.0.1（看 video: 行）", rewrite);
@@ -432,10 +506,10 @@ static void ytp_probe_step(int step) {
         ytp_probe_result bad, good;
 
         ytp_probe_burst(&cfg, YTP_PROBE_HOST_BAD, YTP_PROBE_PORT_BAD, &bad);
-        ytp_probe_report("疑似", YTP_PROBE_HOST_BAD, YTP_PROBE_PORT_BAD, &bad);
+        ytp_probe_report("对照A", YTP_PROBE_HOST_BAD, YTP_PROBE_PORT_BAD, &bad);
 
         ytp_probe_burst(&cfg, YTP_PROBE_HOST_GOOD, YTP_PROBE_PORT_GOOD, &good);
-        ytp_probe_report("基线", YTP_PROBE_HOST_GOOD, YTP_PROBE_PORT_GOOD, &good);
+        ytp_probe_report("对照B", YTP_PROBE_HOST_GOOD, YTP_PROBE_PORT_GOOD, &good);
 
         // 最有用的一条结论：同一个代理、同一时刻，只有某个域名慢。
         // 那就不是我们的代码问题，是上游按域名选路 / 规则匹配 / 节点故障。

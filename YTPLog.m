@@ -199,6 +199,89 @@ void YTPLogLine(const char *format, ...) {
     NSLog(@"[IOSAppProxy] %@", [NSString stringWithUTF8String:body] ?: @"");
 }
 
+void YTPLogText(NSString *format, ...) {
+    if (!format.length) return;
+
+    // 这条路径可能在裸 pthread 上被调用（媒体转发线程），
+    // 那里没有自动 autoreleasepool，必须自己兜一层。
+    @autoreleasepool {
+        va_list ap;
+        va_start(ap, format);
+        NSString *text = [[NSString alloc] initWithFormat:format arguments:ap];
+        va_end(ap);
+
+        // 交给 printf 那条通道时格式串必须是常量：
+        // 拼好的文本里可能含 %，再当格式串用就是二次解释。
+        YTPLogLine("%s", text.UTF8String ?: "");
+    }
+}
+
+#pragma mark - 详细日志
+
+static volatile int gVerbose = 0;
+
+void YTPLogSetVerbose(int on) {
+    int next = on ? 1 : 0;
+    if (gVerbose == next) return;
+    gVerbose = next;
+    YTPLogLine("log: 详细日志已%s（之后只%s请求级明细）",
+               next ? "打开" : "关闭", next ? "记录" : "保留骨架");
+}
+
+int YTPLogVerbose(void) {
+    return gVerbose;
+}
+
+void YTPLogDebug(const char *format, ...) {
+    if (!gVerbose || !format) return;
+
+    char body[900] = {0};
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(body, sizeof(body), format, ap);
+    va_end(ap);
+    YTPLogLine("%s", body);
+}
+
+void YTPLogDebugText(NSString *format, ...) {
+    if (!gVerbose || !format.length) return;
+
+    @autoreleasepool {
+        va_list ap;
+        va_start(ap, format);
+        NSString *text = [[NSString alloc] initWithFormat:format arguments:ap];
+        va_end(ap);
+        YTPLogDebug("%s", text.UTF8String ?: "");
+    }
+}
+
+void YTPLogClear(void) {
+    pthread_mutex_lock(&gLogLock);
+
+    if (gLogFile) {
+        fclose(gLogFile);
+        gLogFile = NULL;
+    }
+    if (gLogPath[0]) {
+        // 用 "w" 截断而不是删文件：删掉之后如果目录权限变了，
+        // 下一次打开可能落不到原来那个路径，用户就找不到日志了。
+        FILE *f = fopen(gLogPath, "w");
+        if (f) {
+            const char *head = "\n----- 日志已清空 -----\n";
+            fputs(head, f);
+            fflush(f);
+            gLogFile = f;
+        }
+    }
+    gBufLen = 0;
+    memset(gBuf, 0, sizeof(gBuf));
+
+    pthread_mutex_unlock(&gLogLock);
+
+    // 文件不可写时上面什么也没做，内存缓冲也清了，这一行会重新建立 gLogFile。
+    YTPLogLine("log: 日志已清空（%s）", gLogPath[0] ? gLogPath : "（文件不可写，只清内存）");
+}
+
 #pragma mark - 读取
 
 NSString *YTPLogFilePath(void) {

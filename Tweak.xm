@@ -41,7 +41,6 @@
 #endif
 
 #import "YTProxyConfig.h"
-#import "YTPDNSRelay.h"
 #import "YTPGestureController.h"
 #import "YTPHookConfig.h"
 #import "YTPLocalProxy.h"
@@ -72,7 +71,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.9.0"
+#define YTP_VERSION "2.0.0"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -454,24 +453,6 @@ static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) 
             errno = ECONNREFUSED;
             return -1;
         }
-        // 公网 DNS 的 UDP 查询：改接到本机中继，再经代理用 TCP DNS 转发。
-        // Google 系 App 自带解析器，直接往 8.8.8.8 发 UDP，手机上代理一开
-        // 这条路基本是断的 —— 域名解析不出来，界面就是一片骨架屏。
-        {
-            struct sockaddr_storage relay;
-            socklen_t relayLen = 0;
-            if (YTPDNSRewrite(addr, &relay, &relayLen)) {
-                int rc = orig_connect(fd, (const struct sockaddr *)&relay, relayLen);
-                int e = errno;
-                if (rc == 0) {
-                    YTP_CONN_NOTE("conn: %s udp53 → 本机 DNS 中继（经代理解析）", txt);
-                    return 0;
-                }
-                YTP_CONN_NOTE("conn: %s udp53 中继建链失败（%s），原样直连", txt, strerror(e));
-                errno = e;
-            }
-        }
-
         int r = orig_connect(fd, addr, len);
         int e = errno;
         if (dport == 53) {
@@ -657,22 +638,6 @@ static ssize_t ytp_sendto_impl(int fd, const void *buf, size_t len, int flags,
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
 
-    // DNS：Cronet 这类自带解析器用 sendto 每次带目的地址发包，
-    // 只在 connect 里改写目标是不够的（带地址会覆盖 connected peer）。
-    // 这里把公网 UDP 53 的报文也导进本机中继。
-    if (to && (to->sa_family == AF_INET || to->sa_family == AF_INET6)) {
-        int st = 0; socklen_t stl = sizeof(st);
-        getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &stl);
-        if (st == SOCK_DGRAM) {
-            struct sockaddr_storage relay;
-            socklen_t relayLen = 0;
-            if (YTPDNSRewrite(to, &relay, &relayLen)) {
-                return orig_sendto(fd, buf, len, flags,
-                                   (const struct sockaddr *)&relay, relayLen);
-            }
-        }
-    }
-
     // QUIC 走的是 sendto/connect(UDP)，不经过 TCP 的 connect。
     // 记下 443/53 这两个端口，就能判断「视频流量到底有没有被 QUIC 绕开」。
     if (to && to->sa_family == AF_INET && gUdpLogLeft > 0) {
@@ -713,23 +678,6 @@ static ssize_t ytp_sendto(int fd, const void *buf, size_t len, int flags,
 static ssize_t ytp_sendmsg_impl(int fd, const struct msghdr *msg, int flags) {
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
-
-    // 同 sendto：带 msg_name 的 UDP DNS 也要导进本机中继
-    if (msg && msg->msg_name) {
-        const struct sockaddr *to = (const struct sockaddr *)msg->msg_name;
-        int st = 0; socklen_t stl = sizeof(st);
-        getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &stl);
-        if (st == SOCK_DGRAM) {
-            struct sockaddr_storage relay;
-            socklen_t relayLen = 0;
-            if (YTPDNSRewrite(to, &relay, &relayLen)) {
-                struct msghdr m = *msg;
-                m.msg_name = &relay;
-                m.msg_namelen = relayLen;
-                return orig_sendmsg(fd, &m, flags);
-            }
-        }
-    }
 
     if (msg && msg->msg_name && gUdpLogLeft > 0) {
         const struct sockaddr *to = (const struct sockaddr *)msg->msg_name;
@@ -943,7 +891,7 @@ static void ytp_scan_section(const struct section_64 *sect, intptr_t slide, uint
                     gHitLogLeft--;
                     const char *img   = _dyld_get_image_name(imgIndex);
                     const char *slash = img ? strrchr(img, '/') : NULL;
-                    YTPLogLine("got: 命中 %s %s %s -> %s%s",
+                    YTPLogDebug("got: 命中 %s %s %s -> %s%s",
                                slash ? slash + 1 : (img ? img : "?"),
                                sect->sectname,
                                gSpecs[i2].name,
@@ -1022,10 +970,10 @@ static void ytp_scan_image_at(uint32_t index) {
                     strstr(nm, "boringssl"));
         if (key && gKeyImgLogLeft > 0) {
             gKeyImgLogLeft--;
-            YTPLogLine("got: 镜像 %s → %d 个 got 段，命中 %d 处（重点）", nm, gotHere, hitHere);
+            YTPLogDebug("got: 镜像 %s → %d 个 got 段，命中 %d 处（重点）", nm, gotHere, hitHere);
         } else if (!key && gGotImgLogLeft > 0) {
             gGotImgLogLeft--;
-            YTPLogLine("got: 镜像 %s → %d 个 got 段，命中 %d 处", nm, gotHere, hitHere);
+            YTPLogDebug("got: 镜像 %s → %d 个 got 段，命中 %d 处", nm, gotHere, hitHere);
         }
     }
 }
@@ -1434,10 +1382,12 @@ static void ytp_install_body(void) {
 
         ytp_hook_config cfg;
         YTPHookConfigSnapshot(&cfg);
-        YTPLogLine("bg: 配置 enabled=%d scope=%s type=%s host=%s port=%u blockQUIC=%d",
+        YTPLogLine("bg: 配置 enabled=%d scope=%s type=%s host=%s port=%u blockQUIC=%d "
+                   "video=%d videoAll=%d verbose=%d",
                    cfg.enabled, ytp_scope_name(cfg.scope).UTF8String,
                    cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
-                   cfg.host, (unsigned int)cfg.port, cfg.blockQUIC);
+                   cfg.host, (unsigned int)cfg.port, cfg.blockQUIC,
+                   cfg.videoRelay, cfg.videoRelayAll, cfg.verboseLog);
 
         // 装得早（0.25 秒）就可能撞上 cfprefsd 还没把 plist 读出来。
         // 这时候别认命，短间隔重试几次 —— 晚装上几百毫秒，总比一条都拦不到强。
@@ -1468,6 +1418,7 @@ static void ytp_install_body(void) {
                        dispatch_get_main_queue(), ^{
             ytp_hook_config c;
             YTPHookConfigSnapshot(&c);
+            if (!c.launchNotice) return;      // 用户关掉了启动提示，连失败提示也不发
             if (c.enabled && c.scope > YTP_SCOPE_OFF) {
                 // 双层架构：高层 swizzle 管首页/列表，低层槽位管 Cronet 视频。
                 // 高层一定装上了（ctor 同步 swizzle，不依赖符号重绑定），
@@ -1494,7 +1445,7 @@ static void ytp_install_body(void) {
                                ytp_work_queue(), ^{
                     int added = ytp_scan_new_images();
                     if (added > 0) {
-                        YTPLogLine("got: 补扫 +%d 处（累计 %d）", added, gPatched);
+                        YTPLogDebug("got: 补扫 +%d 处（累计 %d）", added, gPatched);
                         g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
                     }
                 });

@@ -83,7 +83,8 @@ static NSString *YTPHookScopeName(NSInteger scope) {
     }
 }
 
-static NSString *const kYTPTestTargetHost = @"www.youtube.com";
+// 握手测试用中性目标：只做 CONNECT/TLS，不碰任何具体 App 的域名。
+static NSString *const kYTPTestTargetHost = @"cp.cloudflare.com";
 static const uint16_t kYTPTestTargetPort   = 443;
 
 @interface YTProxySettingsViewController () <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
@@ -93,6 +94,9 @@ static const uint16_t kYTPTestTargetPort   = 443;
 @property (nonatomic, strong) UISwitch *enabledSwitch;
 @property (nonatomic, strong) UISwitch *quicSwitch;
 @property (nonatomic, strong) UISwitch *videoSwitch;
+@property (nonatomic, strong) UISwitch *videoAllSwitch;
+@property (nonatomic, strong) UISwitch *noticeSwitch;
+@property (nonatomic, strong) UISwitch *verboseSwitch;
 
 @property (nonatomic, strong) YTPFieldCell *hostCell;
 @property (nonatomic, strong) YTPFieldCell *portCell;
@@ -102,6 +106,11 @@ static const uint16_t kYTPTestTargetPort   = 443;
 @property (nonatomic, copy, nullable) NSString *testResult;
 @property (nonatomic, assign) BOOL testing;
 @property (nonatomic, assign) BOOL notifiedClose;
+
+- (void)videoAllSwitchChanged:(UISwitch *)sender;
+- (void)noticeSwitchChanged:(UISwitch *)sender;
+- (void)verboseSwitchChanged:(UISwitch *)sender;
+- (void)clearLogTapped;
 
 @end
 
@@ -187,6 +196,21 @@ static const uint16_t kYTPTestTargetPort   = 443;
                          action:@selector(videoSwitchChanged:)
                forControlEvents:UIControlEventValueChanged];
 
+    self.videoAllSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.videoAllSwitch addTarget:self
+                            action:@selector(videoAllSwitchChanged:)
+                  forControlEvents:UIControlEventValueChanged];
+
+    self.noticeSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.noticeSwitch addTarget:self
+                          action:@selector(noticeSwitchChanged:)
+                forControlEvents:UIControlEventValueChanged];
+
+    self.verboseSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.verboseSwitch addTarget:self
+                           action:@selector(verboseSwitchChanged:)
+                 forControlEvents:UIControlEventValueChanged];
+
     self.hostCell = [[YTPFieldCell alloc] initWithName:@"服务器" placeholder:@"IP 或域名，如 192.168.3.9"];
     self.hostCell.field.keyboardType = UIKeyboardTypeURL;
     self.hostCell.field.delegate = self;
@@ -226,6 +250,9 @@ static const uint16_t kYTPTestTargetPort   = 443;
     self.enabledSwitch.on = cfg.enabled;
     self.quicSwitch.on = cfg.blockQUIC;
     self.videoSwitch.on = cfg.videoRelay;
+    self.videoAllSwitch.on = cfg.videoRelayAll;
+    self.noticeSwitch.on = cfg.launchNotice;
+    self.verboseSwitch.on = cfg.verboseLog;
     [self.tableView reloadData];
 }
 
@@ -271,6 +298,33 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [self.tableView reloadData];
 }
 
+- (void)videoAllSwitchChanged:(UISwitch *)sender {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    cfg.videoRelayAll = sender.isOn;
+    [cfg save];
+    YTPHookConfigPublish();
+    YTPShowToast(sender.isOn
+                 ? @"已开全量改写（地址看不出是媒体的 App 才需要）"
+                 : @"已回到按后缀/CDN 判定（更稳）");
+}
+
+- (void)noticeSwitchChanged:(UISwitch *)sender {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    cfg.launchNotice = sender.isOn;
+    [cfg save];
+    YTPHookConfigPublish();
+    YTPShowToast(sender.isOn ? @"启动时会提示一次" : @"启动时不再提示");
+}
+
+- (void)verboseSwitchChanged:(UISwitch *)sender {
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    cfg.verboseLog = sender.isOn;
+    [cfg save];
+    YTPHookConfigPublish();      // publish 里会同步日志等级
+    YTPShowToast(sender.isOn ? @"详细日志已开（每条请求都记，会稍慢）"
+                             : @"详细日志已关（只留骨架日志）");
+}
+
 - (void)saveTapped {
     [self.view endEditing:YES];
 
@@ -294,6 +348,9 @@ static const uint16_t kYTPTestTargetPort   = 443;
     cfg.enabled  = self.enabledSwitch.isOn;
     cfg.blockQUIC = self.quicSwitch.isOn;
     cfg.videoRelay = self.videoSwitch.isOn;
+    cfg.videoRelayAll = self.videoAllSwitch.isOn;
+    cfg.launchNotice = self.noticeSwitch.isOn;
+    cfg.verboseLog = self.verboseSwitch.isOn;
     [cfg save];
     YTPHookConfigPublish();
 
@@ -414,7 +471,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     }
 
     self.testing = YES;
-    self.testResult = @"⏳ 正在连接代理…";
+    self.testResult = @"⏳ 正在连接代理并测出口…";
     [self.tableView reloadData];
 
     NSString *user = self.userCell.field.text ?: @"";
@@ -422,23 +479,51 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSString *result = YTPRunProxyTest(host, (uint16_t)port, user, password,
-                                           [YTProxyConfig shared].proxyType,
-                                           kYTPTestTargetHost, kYTPTestTargetPort, 6.0);
-        dispatch_async(dispatch_get_main_queue(), ^{
+        // ① 先量「到代理的握手」—— 这一步不依赖任何 App，能区分
+        //    「代理本身连不上」和「连上了但数据过不去」。
+        NSString *handshake = YTPRunProxyTest(host, (uint16_t)port, user, password,
+                                              [YTProxyConfig shared].proxyType,
+                                              kYTPTestTargetHost, kYTPTestTargetPort, 6.0);
+        // ② 再走真实 HTTPS 取出口信息（复用宿主 App 自己的网络栈）。
+        YTPProbeFetchExitInfo(^(NSString *info) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.testing = NO;
-            strongSelf.testResult = result;
+            strongSelf.testResult = [NSString stringWithFormat:@"%@\n%@", handshake, info];
             [strongSelf.tableView reloadData];
         });
     });
 }
 
+- (void)clearLogTapped {
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"清空日志"
+                                            message:@"会把当前日志文件截断，之后继续往同一个文件写。"
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清空"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        YTPLogClear();
+        YTPShowToast(@"日志已清空");
+        [weakSelf.tableView reloadData];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)resetTapped {
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"恢复默认设置"
-                                            message:[NSString stringWithFormat:@"会把本 App 的配置还原成 %@:%u，并把代理开关关掉",
+                                            message:[NSString stringWithFormat:
+                                                     @"会把本 App 的配置还原成 %@:%u，"
+                                                     @"代理 / QUIC / 视频转发 / 详细日志全部关闭，"
+                                                     @"Hook 范围回到「全部镜像」",
                                                      YTPDefaultHost, (unsigned int)YTPDefaultPort]
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
@@ -486,8 +571,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
     switch (section) {
         case YTPSectionSwitch:   return 1;
         case YTPSectionServer:   return 5;
-        case YTPSectionAdvanced: return 3;
-        case YTPSectionDiagnose: return 4;
+        case YTPSectionAdvanced: return 5;
+        case YTPSectionDiagnose: return 6;
         default:                 return 0;
     }
 }
@@ -545,6 +630,18 @@ static const uint16_t kYTPTestTargetPort   = 443;
                                       toggle:self.videoSwitch];
         }
 
+        if (indexPath.row == 2) {
+            return [self switchCellWithTitle:@"全量改写视频地址"
+                                      detail:@"不看后缀/CDN，一律改写（仅当视频仍直连时开）"
+                                      toggle:self.videoAllSwitch];
+        }
+
+        if (indexPath.row == 3) {
+            return [self switchCellWithTitle:@"启动提示"
+                                      detail:@"进入 App 时提示一次当前代理状态"
+                                      toggle:self.noticeSwitch];
+        }
+
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                                        reuseIdentifier:nil];
         cell.textLabel.font = [UIFont systemFontOfSize:16];
@@ -559,12 +656,18 @@ static const uint16_t kYTPTestTargetPort   = 443;
     }
 
     if (indexPath.section == YTPSectionDiagnose) {
+        if (indexPath.row == 0) {
+            return [self switchCellWithTitle:@"详细日志"
+                                      detail:@"记录每条请求；关掉更快，只留骨架"
+                                      toggle:self.verboseSwitch];
+        }
+
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                                        reuseIdentifier:nil];
         cell.textLabel.font = [UIFont systemFontOfSize:16];
 
-        if (indexPath.row == 0) {
-            cell.textLabel.text = self.testing ? @"正在测试…" : @"测试代理连通性";
+        if (indexPath.row == 1) {
+            cell.textLabel.text = self.testing ? @"正在测速…" : @"测速与出口信息";
             cell.textLabel.textColor = self.view.tintColor;
             if (self.testing) {
                 UIActivityIndicatorView *spinner =
@@ -574,14 +677,17 @@ static const uint16_t kYTPTestTargetPort   = 443;
             } else {
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             }
-        } else if (indexPath.row == 1) {
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = @"端到端自检（真实 HTTPS）";
             cell.textLabel.textColor = self.view.tintColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 2) {
+        } else if (indexPath.row == 3) {
             cell.textLabel.text = @"查看运行日志";
             cell.textLabel.textColor = self.view.tintColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 4) {
+            cell.textLabel.text = @"清空日志";
+            cell.textLabel.textColor = self.view.tintColor;
         } else {
             cell.textLabel.text = @"恢复默认设置";
             cell.textLabel.textColor = UIColor.systemRedColor;
@@ -610,7 +716,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == YTPSectionSwitch) return 64.0;
-    if (indexPath.section == YTPSectionAdvanced) return indexPath.row == 2 ? 52.0 : 64.0;
+    if (indexPath.section == YTPSectionAdvanced) return indexPath.row == 4 ? 52.0 : 64.0;
+    if (indexPath.section == YTPSectionDiagnose) return indexPath.row == 0 ? 64.0 : 52.0;
     return 52.0;
 }
 
@@ -629,19 +736,21 @@ static const uint16_t kYTPTestTargetPort   = 443;
         return;
     }
 
-    if (indexPath.section == YTPSectionAdvanced && indexPath.row == 2) {
+    if (indexPath.section == YTPSectionAdvanced && indexPath.row == 4) {
         [self scopeTapped];
         return;
     }
 
     if (indexPath.section == YTPSectionDiagnose) {
-        if (indexPath.row == 0) {
+        if (indexPath.row == 1) {
             [self testTapped];
-        } else if (indexPath.row == 1) {
-            [self selfTestTapped];
         } else if (indexPath.row == 2) {
+            [self selfTestTapped];
+        } else if (indexPath.row == 3) {
             [self showLogTapped];
-        } else {
+        } else if (indexPath.row == 4) {
+            [self clearLogTapped];
+        } else if (indexPath.row == 5) {
             [self resetTapped];
         }
     }
@@ -681,9 +790,9 @@ static const uint16_t kYTPTestTargetPort   = 443;
                        YTPLocalProxyTotalCount()]
                     : @"尚未启动（视频请求过系统代理后才会起）",
                 YTPConnectHitCount(),
-                // 0 次是 X 的正常形态，不解释一下会被当成故障
+                // 0 次很常见（CFNetwork 自建连接不走 connect），不解释一下会被当成故障
                 (YTPConnectHitCount() == 0 && [YTProxyConfig shared].hookScope > YTP_SCOPE_OFF)
-                    ? @"（本进程流量不走 connect，属正常）" : @""];
+                    ? @"（很多 App 如此，属正常）" : @""];
             return [NSString stringWithFormat:
                     @"App：%@%@%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
                     YTPCurrentBundleID(), layers, lp,
@@ -702,16 +811,19 @@ static const uint16_t kYTPTestTargetPort   = 443;
                 video = [NSString stringWithFormat:@"视频转发：%@", YTPMediaRelayStatusLine()];
             }
             return [NSString stringWithFormat:
-                    @"YouTube / Google 系 App 默认走 HTTP/3（UDP 443），不阻断会绕过代理直连。\n"
+                    @"阻断 QUIC：很多 App 默认走 HTTP/3（UDP 443），不拦会绕过代理直连。\n"
                     @"%@\n"
-                    @"视频转发只改写白名单里的媒体地址（*.twimg.com、googlevideo、m3u8/mp4/ts），"
-                    @"接口与图片不受影响；关掉它不影响帖子浏览。\n"
+                    @"视频转发只改判定为媒体的地址（m3u8/mp4/ts 等后缀、常见媒体 CDN、"
+                    @"含 /video/ 这类线索的路径），接口与图片不受影响；"
+                    @"地址看不出是媒体时才需要开「全量改写」。\n"
                     @"Hook 范围：%@ —— 关掉之后代理一定不生效，只保留设置界面。",
                     video, YTPHookScopeName([YTProxyConfig shared].hookScope)];
         }
         case YTPSectionDiagnose:
-            return self.testResult ?: [NSString stringWithFormat:@"点「测试代理连通性」验证配置（经代理访问 %@:%u）。",
-                                       kYTPTestTargetHost, (unsigned int)kYTPTestTargetPort];
+            return self.testResult ?: [NSString stringWithFormat:
+                    @"测速会先量到代理的握手，再用真实 HTTPS 取一条出口信息（经 %@:%u）。\n"
+                    @"详细日志会逐条记录请求，排查时开、平时关，关掉更流畅。",
+                    kYTPTestTargetHost, (unsigned int)kYTPTestTargetPort];
         default:
             return nil;
     }
