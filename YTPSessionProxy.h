@@ -26,4 +26,8 @@ FOUNDATION_EXPORT BOOL YTPSessionProxyInstalled(void);
 /// 供 CFNetworkCopySystemProxySettings 的替换函数使用。
 FOUNDATION_EXPORT NSDictionary * _Nullable YTPSessionProxyDictionary(void);
 
+/// 代理字典 getter 被读取的累计次数（CFNetwork 每建一条连接读一次）。
+/// 用来看 App 是否在反复重建连接 —— 读次数异常高通常意味着连接复用失败。
+FOUNDATION_EXPORT int YTPSessionProxyGetterReads(void);
+
 NS_ASSUME_NONNULL_END

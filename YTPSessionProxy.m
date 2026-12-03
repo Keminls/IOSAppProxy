@@ -50,9 +50,22 @@ NSDictionary *YTPSessionProxyDictionary(void) {
     YTPHookConfigSnapshot(&cfg);
 
     // 代理没开 / 配置没就绪时不干预，让 App 自己的（以及 VPN 下发的）
-    // 设置原样生效。这里**不看 hookScope**：scope 只决定 C 层 connect
-    // hook 改哪些镜像，收窄它不该连带把高层代理也关掉。
+    // 设置原样生效。
     if (!cfg.ready || !cfg.enabled) return nil;
+
+    // 范围=关闭 的语义是「完全不 hook」。高层注入也必须一起停，否则用户
+    // 以为代理已经关了，实际 NSURLSession 还在偷偷走代理。
+    // 这也正好是一个干净的 A/B 开关：某个 App 被高层注入拖慢时，
+    // 把范围改成「关闭」就能立刻验证是不是这层的锅。
+    if (cfg.scope <= YTP_SCOPE_OFF) {
+        static int sScopeOffNoted = 0;
+        if (!sScopeOffNoted) {
+            sScopeOffNoted = 1;
+            YTPLogLine("session: 范围=关闭，会话层注入已停用（NSURLSession 走系统代理/直连）");
+        }
+        return nil;
+    }
+
     if (cfg.host[0] == '\0' || cfg.port == 0) return nil;
 
     NSString *host = [NSString stringWithUTF8String:cfg.host];
@@ -148,7 +161,16 @@ static void YTPSwizzle(Class cls, SEL original, SEL replacement, BOOL isClassMet
 
 /// 最后一道防线：哪怕 App 手工构造 configuration，NSURLSession 读属性时
 /// 拿到的仍然是我们的字典。
+/// 这里顺带记一个读次数：CFNetwork 每建一条连接都会读一次代理字典，
+/// 读次数远大于「注入次数」就说明 App 在反复重建连接（X 那种卡顿的典型特征）。
+static int gProxyGetterReads = 0;
+
+int YTPSessionProxyGetterReads(void) {
+    return __sync_fetch_and_add(&gProxyGetterReads, 0);
+}
+
 - (NSDictionary *)ytp_connectionProxyDictionary {
+    __sync_fetch_and_add(&gProxyGetterReads, 1);
     NSDictionary *ours = YTPSessionProxyDictionary();
     if (ours) return ours;
     return [self ytp_connectionProxyDictionary];   // 已交换 → 原实现

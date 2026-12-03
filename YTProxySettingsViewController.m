@@ -277,7 +277,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [cfg save];
     YTPHookConfigPublish();
 
-    YTPShowToast([NSString stringWithFormat:@"已保存 %@，新连接立即生效", cfg.endpointDescription]);
+    YTPShowToast([NSString stringWithFormat:@"已保存 %@，重启 App 后生效", cfg.endpointDescription]);
     [self.tableView reloadData];
 }
 
@@ -609,8 +609,11 @@ static const uint16_t kYTPTestTargetPort   = 443;
             // 用户能一眼看出是哪一层没生效。
             NSString *layers = [NSString stringWithFormat:
                 @"\n会话层（首页/列表）：%@\n隧道层（视频 CONNECT）：%@",
-                (YTPSessionProxyInstalled() && [YTProxyConfig shared].enabled)
-                    ? @"已启用" : @"未启用",
+                (YTPSessionProxyInstalled() && [YTProxyConfig shared].enabled
+                 && [YTProxyConfig shared].hookScope > YTP_SCOPE_OFF)
+                    ? [NSString stringWithFormat:@"已启用（代理字典被读 %d 次）",
+                       YTPSessionProxyGetterReads()]
+                    : @"未启用",
                 dead ? @"未挂载" : [NSString stringWithFormat:@"已挂载（%@）", summary]];
             return [NSString stringWithFormat:
                     @"App：%@%@%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
@@ -618,7 +621,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
                     dead ? @"\n⚠️ 隧道层没挂上，视频可能走直连；会话层不受影响" : @""];
         }
         case YTPSectionServer:
-            return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。保存后只影响新建立的连接。",
+            return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。\n⚠️ 保存后需要重启 App 才生效：NSURLSession 的代理字典在 session 建立时就固定下来了，已存在的长连接不会切换。",
                     [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP（CONNECT 隧道）" : @"SOCKS5"];
         case YTPSectionAdvanced:
             return [NSString stringWithFormat:@"YouTube / Google 系 App 默认走 HTTP/3（UDP 443），不阻断会绕过代理直连。\nHook 范围：%@ —— 关掉之后代理一定不生效，只保留设置界面。",
