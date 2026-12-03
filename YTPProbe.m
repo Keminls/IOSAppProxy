@@ -16,6 +16,7 @@
 #import "YTPGestureController.h"
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
+#import "YTPMediaProbe.h"
 #import "YTPRuntime.h"
 #import "YTPSessionProxy.h"
 #import "YTPTunnel.h"
@@ -320,7 +321,7 @@ void YTPProbeSelfTestNow(void) {
 
 static void ytp_probe_heartbeat(void) {
     YTPLogLine("stat: 注入=%d 读字典=%d connect命中=%d gai命中=%d 隧道累计=%d "
-               "sysproxy命中=%d 监听端口=%d 回退上游=%d",
+               "sysproxy命中=%d 监听端口=%d 回退上游=%d 媒体资源=%d 会话视频请求=%d",
                YTPSessionProxyInjectCount(),
                YTPSessionProxyGetterReads(),
                YTPConnectHitCount(),
@@ -328,7 +329,9 @@ static void ytp_probe_heartbeat(void) {
                YTPLocalProxyTotalCount(),
                YTPSystemProxyHitCount(),
                YTPLocalProxyListenerPort(),
-               YTPSystemProxyListenerMissed());
+               YTPSystemProxyListenerMissed(),
+               YTPMediaAssetCount(),
+               YTPMediaSessionCount());
 }
 
 #pragma mark - 调度

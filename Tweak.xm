@@ -48,6 +48,7 @@
 #import "YTPLog.h"
 #import "YTPNotifier.h"
 #import "YTPProbe.h"
+#import "YTPMediaProbe.h"
 #import "YTPRuntime.h"
 #import "YTPSessionProxy.h"
 #import "YTPTunnel.h"
@@ -71,7 +72,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.8.1"
+#define YTP_VERSION "1.8.2"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -1555,6 +1556,16 @@ __attribute__((constructor)) static void ytp_init(void) {
         //    这条路上（CFNetwork 内置代理）我们没有任何日志，只能自己造
         //    几条连接去量上游。代理没启用时它自己会立刻退出。
         YTPProbeStart();
+
+        // ④ 媒体探针：只记录 AVURLAsset / AVPlayerItem / NSURLSession 的
+        //    视频 URL，不改任何行为。1.8.1 证明了「系统代理指向自己」收不到
+        //    连接，需要先确认视频的网络 I/O 到底在不在本进程，再决定是走
+        //    AVAssetResourceLoader 接管，还是承认进程内无解。
+        @try {
+            YTPMediaProbeInstall();
+        } @catch (NSException *e) {
+            YTPLogLine("ctor: 媒体探针安装异常 %s", e.reason.UTF8String ?: "?");
+        }
 #endif
 
         // 手势入口两种模式都要有（安全版就是靠它进设置界面的）。
