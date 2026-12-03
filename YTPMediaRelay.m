@@ -198,8 +198,13 @@ static int64_t ytp_mr_now_ns(void) {
  */
 
 @interface YTPMRStream : NSObject
+{
+@public
+    /// 保护 fd 与写操作。用 ivar 而不是 property：C 函数里要取它的地址
+    /// （pthread_mutex_lock(&s->ioLock)），property 表达式取不到地址。
+    pthread_mutex_t ioLock;
+}
 @property (nonatomic, assign) int fd;
-@property (nonatomic, assign) pthread_mutex_t ioLock;   ///< 保护 fd 与写操作
 @property (nonatomic, copy)   NSString *display;        ///< host+path，日志用
 @property (nonatomic, copy)   NSString *range;          ///< 客户端给的 Range
 @property (nonatomic, assign) BOOL headOnly;
@@ -225,7 +230,7 @@ static int64_t ytp_mr_now_ns(void) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        pthread_mutex_init(&_ioLock, NULL);
+        pthread_mutex_init(&ioLock, NULL);
         _fd = -1;
         _remain = -1;
         _total = -1;
@@ -235,7 +240,7 @@ static int64_t ytp_mr_now_ns(void) {
 }
 
 - (void)dealloc {
-    pthread_mutex_destroy(&_ioLock);
+    pthread_mutex_destroy(&ioLock);
 }
 
 @end
@@ -262,19 +267,19 @@ static void ytp_mr_stream_detach(YTPMRStream *stream) {
 /// 迟到的回调看到 -1 直接放弃，不会写到已经被复用的 fd 上。
 static BOOL ytp_mr_stream_send(YTPMRStream *stream, const void *bytes, size_t length) {
     if (!stream || !bytes || length == 0) return YES;
-    pthread_mutex_lock(&stream.ioLock);
+    pthread_mutex_lock(&stream->ioLock);
     BOOL ok = NO;
     if (stream.fd >= 0) ok = ytp_mr_send_all(stream.fd, bytes, length);
-    pthread_mutex_unlock(&stream.ioLock);
+    pthread_mutex_unlock(&stream->ioLock);
     return ok;
 }
 
 static void ytp_mr_stream_close(YTPMRStream *stream) {
     if (!stream) return;
-    pthread_mutex_lock(&stream.ioLock);
+    pthread_mutex_lock(&stream->ioLock);
     int fd = stream.fd;
     stream.fd = -1;
-    pthread_mutex_unlock(&stream.ioLock);
+    pthread_mutex_unlock(&stream->ioLock);
     if (fd >= 0) {
         shutdown(fd, SHUT_RDWR);
         close(fd);
