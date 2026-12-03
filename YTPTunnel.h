@@ -45,4 +45,13 @@ FOUNDATION_EXPORT NSString *YTPRunProxyTest(NSString *proxyHost, uint16_t proxyP
                                             NSString *targetHost, uint16_t targetPort,
                                             NSTimeInterval timeout);
 
+/// 单次探测，「连代理 + 握手到 target」的纯数字版本，给并发探测用。
+/// 返回耗时毫秒（>=0）；失败返回 -1，原因写进 errOut。
+/// 全程直连（自动旁路自己的 hook），可在任意后台线程调用。
+FOUNDATION_EXPORT double YTPProbeOnce(const char *proxyHost, uint16_t proxyPort,
+                                      NSInteger proxyType,
+                                      const char *targetHost, uint16_t targetPort,
+                                      NSTimeInterval timeout,
+                                      char * _Nullable errOut, size_t errCap);
+
 NS_ASSUME_NONNULL_END

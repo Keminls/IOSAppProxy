@@ -47,6 +47,7 @@
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
 #import "YTPNotifier.h"
+#import "YTPProbe.h"
 #import "YTPRuntime.h"
 #import "YTPSessionProxy.h"
 #import "YTPTunnel.h"
@@ -70,7 +71,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.7.1"
+#define YTP_VERSION "1.7.2"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -220,6 +221,15 @@ static int ytp_fail_open(int fd, const struct sockaddr *addr, socklen_t len, int
 // 被调用时又为什么直连了。没有这些信息，下一步只能靠猜。
 static int gConnLogLeft = 60;
 
+// 诊断用累加计数（不参与任何决策）：槽位换上了 ≠ 被调用过。
+// X 的日志里「替换 24 处、conn 0 条」，只有把调用次数单独记下来，
+// 才能一眼区分「没换上」和「换上了但没人调」。
+static int gConnHitCount = 0;
+static int gGaiHitCount  = 0;
+
+int YTPConnectHitCount(void)   { return __sync_fetch_and_add(&gConnHitCount, 0); }
+int YTPGetAddrInfoHitCount(void) { return __sync_fetch_and_add(&gGaiHitCount, 0); }
+
 static void ytp_addr_text(const struct sockaddr *addr, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -322,6 +332,8 @@ static BOOL ytp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in *ou
 }
 
 static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) {
+    __sync_fetch_and_add(&gConnHitCount, 1);
+
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
 
@@ -497,6 +509,8 @@ static int gAddrLogLeft = 20;
 
 static int ytp_getaddrinfo_impl(const char *node, const char *service,
                                 const struct addrinfo *hints, struct addrinfo **res) {
+    __sync_fetch_and_add(&gGaiHitCount, 1);
+
     int r = orig_getaddrinfo(node, service, hints, res);
     if (r != 0 || !res || !*res || !node) return r;
 
@@ -1221,10 +1235,10 @@ static void ytp_install_body(void) {
 
         ytp_hook_config cfg;
         YTPHookConfigSnapshot(&cfg);
-        YTPLogLine("bg: 配置 enabled=%d scope=%s type=%s host=%s port=%u",
+        YTPLogLine("bg: 配置 enabled=%d scope=%s type=%s host=%s port=%u blockQUIC=%d",
                    cfg.enabled, ytp_scope_name(cfg.scope).UTF8String,
                    cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
-                   cfg.host, (unsigned int)cfg.port);
+                   cfg.host, (unsigned int)cfg.port, cfg.blockQUIC);
 
         // 装得早（0.25 秒）就可能撞上 cfprefsd 还没把 plist 读出来。
         // 这时候别认命，短间隔重试几次 —— 晚装上几百毫秒，总比一条都拦不到强。
@@ -1338,6 +1352,11 @@ __attribute__((constructor)) static void ytp_init(void) {
         // 扫描 794 个镜像实测 75ms，放后台队列完全赶得及第一批连接。
         // 这一层管 Cronet / AVPlayer 走 127.0.0.1:1082 的 CONNECT 隧道（视频）。
         ytp_schedule_install_after(0.25, "启动早期");
+
+        // ③ 自检：8 秒后开始记计数器心跳、并发探测隧道建立耗时。
+        //    这条路上（CFNetwork 内置代理）我们没有任何日志，只能自己造
+        //    几条连接去量上游。代理没启用时它自己会立刻退出。
+        YTPProbeStart();
 #endif
 
         // 手势入口两种模式都要有（安全版就是靠它进设置界面的）。

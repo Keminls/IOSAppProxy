@@ -18,6 +18,7 @@ IOSAppProxy_FILES = Tweak.xm \
                     YTPLocalProxy.m \
                     YTPDNSRelay.m \
                     YTPSessionProxy.m \
+                    YTPProbe.m \
                     YTPNotifier.m \
                     YTPLog.m \
                     YTPGestureController.m \

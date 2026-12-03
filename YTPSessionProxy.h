@@ -30,4 +30,7 @@ FOUNDATION_EXPORT NSDictionary * _Nullable YTPSessionProxyDictionary(void);
 /// 用来看 App 是否在反复重建连接 —— 读次数异常高通常意味着连接复用失败。
 FOUNDATION_EXPORT int YTPSessionProxyGetterReads(void);
 
+/// 成功把代理字典写进 configuration 的累计次数（不等于建连次数）。
+FOUNDATION_EXPORT int YTPSessionProxyInjectCount(void);
+
 NS_ASSUME_NONNULL_END

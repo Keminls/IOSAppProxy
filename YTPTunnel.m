@@ -430,6 +430,69 @@ static NSString *ytp_run_proxy_test_inner(NSString *proxyHost, uint16_t proxyPor
             proxyHost, (unsigned int)proxyPort, targetHost, (unsigned int)targetPort];
 }
 
+// ---- 并发探测用的单次版本 ----
+// 「卡住 → 突然全通 → 又卡」这种曲线，最可能的解释是**隧道建立被串行化**：
+// 一批连接排在同一条握手上，等它通了整批一起放行。要证实这点，就得同时发
+// 多条探测，看是「全部一样快」还是「一条卡 10 秒、其余几百毫秒」。
+// 所以这里只做一件事：建连 + 握手，返回毫秒，失败返回 -1。
+double YTPProbeOnce(const char *proxyHost, uint16_t proxyPort,
+                    NSInteger proxyType,
+                    const char *targetHost, uint16_t targetPort,
+                    NSTimeInterval timeout,
+                    char *errOut, size_t errCap) {
+    if (errOut && errCap) errOut[0] = '\0';
+    if (!proxyHost || !proxyHost[0] || proxyPort == 0) {
+        if (errOut) snprintf(errOut, errCap, "proxy empty");
+        return -1;
+    }
+
+    NSTimeInterval begin = [NSDate timeIntervalSinceReferenceDate];
+
+    struct in_addr proxyAddr;
+    if (!ytp_resolve_ipv4(proxyHost, &proxyAddr)) {
+        if (errOut) snprintf(errOut, errCap, "resolve proxy failed");
+        return -1;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (errOut) snprintf(errOut, errCap, "socket(%s)", strerror(errno));
+        return -1;
+    }
+
+    struct timeval tv;
+    tv.tv_sec  = (time_t)MAX(1, (int)timeout);
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(proxyPort);
+    sa.sin_addr   = proxyAddr;
+
+    YTPSetBypassHook(YES);
+    BOOL ok = ytp_timed_connect(fd, (struct sockaddr *)&sa, sizeof(sa), timeout);
+    int e  = errno;
+    YTPSetBypassHook(NO);
+
+    if (!ok) {
+        close(fd);
+        if (errOut) snprintf(errOut, errCap, "connect %s", e == ETIMEDOUT ? "timeout" : strerror(e));
+        return -1;
+    }
+
+    BOOL hs = YTPHandshakeC(fd, proxyType, targetHost, targetPort, NULL, NULL);
+    close(fd);
+    if (!hs) {
+        if (errOut) snprintf(errOut, errCap, "handshake failed");
+        return -1;
+    }
+
+    return ([NSDate timeIntervalSinceReferenceDate] - begin) * 1000.0;
+}
+
 // 外层只负责把开始和结果写进日志。
 // 用户点「测试连通性」的时候，日志里必须留下痕迹 —— 否则「代理到底通不通」
 // 这件事永远只能靠猜。

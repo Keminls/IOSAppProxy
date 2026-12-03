@@ -26,4 +26,13 @@ FOUNDATION_EXPORT void YTPSetBypassHook(BOOL bypass);
 /// 改完「Hook 范围」后调用一次就能生效；走 inline hook 时这个函数什么都不做。
 FOUNDATION_EXPORT void YTPHookRescan(void);
 
+/// connect hook 被真实调用的累计次数。
+/// 槽位替换了几十处但这个值一直是 0，说明本进程的流量**根本不走 connect**
+/// （典型：App 用 CFNetwork 内置代理 / Network.framework / 自己的 QUIC 栈）。
+/// X 就是这种情况 —— 看到 0 不必当成故障，但要知道低层这层没参与。
+FOUNDATION_EXPORT int YTPConnectHitCount(void);
+
+/// getaddrinfo hook 被真实调用的累计次数。同样为 0 说明解析不经过我们。
+FOUNDATION_EXPORT int YTPGetAddrInfoHitCount(void);
+
 NS_ASSUME_NONNULL_END

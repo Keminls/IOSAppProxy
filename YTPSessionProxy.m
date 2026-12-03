@@ -169,6 +169,10 @@ int YTPSessionProxyGetterReads(void) {
     return __sync_fetch_and_add(&gProxyGetterReads, 0);
 }
 
+int YTPSessionProxyInjectCount(void) {
+    return __sync_fetch_and_add(&gSessionApplyCount, 0);
+}
+
 - (NSDictionary *)ytp_connectionProxyDictionary {
     __sync_fetch_and_add(&gProxyGetterReads, 1);
     NSDictionary *ours = YTPSessionProxyDictionary();
