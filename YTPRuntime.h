@@ -35,4 +35,12 @@ FOUNDATION_EXPORT int YTPConnectHitCount(void);
 /// getaddrinfo hook 被真实调用的累计次数。同样为 0 说明解析不经过我们。
 FOUNDATION_EXPORT int YTPGetAddrInfoHitCount(void);
 
+/// CFNetworkCopySystemProxySettings 被调用的累计次数。
+/// 这个数字正常应该一直在涨（CFNetwork 每建一条连接都会问一次）。
+/// 它涨、但「隧道累计」不涨 → 系统代理没被采纳，或媒体加载不在本进程。
+FOUNDATION_EXPORT int YTPSystemProxyHitCount(void);
+
+/// 系统代理层因为监听端口起不来而退回「直连上游」的次数（正常应为 0）。
+FOUNDATION_EXPORT int YTPSystemProxyListenerMissed(void);
+
 NS_ASSUME_NONNULL_END

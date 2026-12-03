@@ -71,7 +71,7 @@
 #define YTP_SAFE_MODE 0
 #endif
 
-#define YTP_VERSION "1.8.0"
+#define YTP_VERSION "1.8.1"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -150,20 +150,64 @@ static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void) = NULL;
 //  但 CFNetworkCopySystemProxySettings 是**跨镜像**调用的，走 __got，
 //  槽位重绑定能改到。改掉它，CFNetwork 就会认为系统配置了代理，
 //  视频的 TCP 连接会主动连到我们的代理端口，而不是直连目标 IP。
+//  v1.8.1：不再把系统代理指向上游，而是指向**我们自己的监听端口**。
+//
+//  1.8.0 的日志证明 CFNetwork 确实来问过系统代理（8 次都返回了 192.168.3.9:7890），
+//  但之后 connect 命中 0、隧道 0，视频依旧失败 —— 三种完全不同的原因在日志上
+//  长得一模一样：没采纳 / 采纳了但上游转发有问题 / 媒体加载根本不在本进程。
+//
+//  指向 127.0.0.1:<我们的端口> 能把它们彻底分开：
+//    · 有连接进来 → 采纳了，问题出在转发，我们能看到 CONNECT 的目标域名并修；
+//    · 一条都没有 → 没采纳（或媒体在 mediaplaybackd 里），进程内无解。
+static int gSysProxyHits = 0;
+static int gSysProxyListenerMissed = 0;
+
+int YTPSystemProxyHitCount(void) { return __sync_fetch_and_add(&gSysProxyHits, 0); }
+int YTPSystemProxyListenerMissed(void) { return __sync_fetch_and_add(&gSysProxyListenerMissed, 0); }
+
 static CFDictionaryRef ytp_CFNetworkCopySystemProxySettings(void) {
-    NSDictionary *proxy = YTPSessionProxyDictionary();
-    if (proxy) {
-        static int sLogged = 0;
-        int n = __sync_fetch_and_add(&sLogged, 1);
-        if (n < 8) {
+    NSDictionary *upstream = YTPSessionProxyDictionary();
+    if (upstream) {
+        int n = __sync_fetch_and_add(&gSysProxyHits, 1);
+
+        // 让系统代理指向自己：视频的每条 TCP 连接都会先进到这里。
+        int port = YTPLocalProxyEnsureListener();
+        if (port > 0) {
+            NSString *host = @"127.0.0.1";
+            NSNumber *pnum = @(port);
+            NSMutableDictionary *d = [NSMutableDictionary dictionary];
+            d[@"HTTPEnable"]  = @1;
+            d[@"HTTPProxy"]   = host;
+            d[@"HTTPPort"]    = pnum;
+            d[@"HTTPSEnable"] = @1;
+            d[@"HTTPSProxy"]  = host;
+            d[@"HTTPSPort"]   = pnum;
+            // 关掉 PAC / WPAD / 简单主机名例外，避免系统绕开我们的端口
+            d[@"ProxyAutoConfigEnable"]    = @0;
+            d[@"ProxyAutoDiscoveryEnable"] = @0;
+            d[@"ExcludeSimpleHostnames"]   = @0;
+
+            if (n < 12 || (n % 100) == 0) {
+                ytp_hook_config c;
+                YTPHookConfigSnapshot(&c);
+                YTPLogLine("sysproxy: 返回本机 127.0.0.1:%d（第 %d 次，出口 %s %s:%u）",
+                           port, n + 1,
+                           c.type == YTPProxyTypeHTTP ? "http" : "socks5",
+                           c.host, (unsigned int)c.port);
+            }
+            return (CFDictionaryRef)CFRetain((__bridge CFTypeRef)d);
+        }
+
+        // 监听起不来（端口耗尽等极端情况）才退回直连上游，保持原有行为。
+        __sync_fetch_and_add(&gSysProxyListenerMissed, 1);
+        if (n < 12) {
             ytp_hook_config c;
             YTPHookConfigSnapshot(&c);
-            YTPLogLine("sysproxy: 系统代理查询 → 返回 %s %s:%u（第 %d 次）",
+            YTPLogLine("sysproxy: 监听不可用，退回直连上游 %s %s:%u（第 %d 次）",
                        c.type == YTPProxyTypeHTTP ? "http" : "socks5",
                        c.host, (unsigned int)c.port, n + 1);
         }
-        // 调用方会 CFRelease，这里必须交给它一个 +1 的引用。
-        return (CFDictionaryRef)CFRetain((__bridge CFTypeRef)proxy);
+        return (CFDictionaryRef)CFRetain((__bridge CFTypeRef)upstream);
     }
     if (orig_CFNetworkCopySystemProxySettings)
         return orig_CFNetworkCopySystemProxySettings();

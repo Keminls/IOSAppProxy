@@ -319,12 +319,16 @@ void YTPProbeSelfTestNow(void) {
 #pragma mark - 心跳
 
 static void ytp_probe_heartbeat(void) {
-    YTPLogLine("stat: 注入=%d 读字典=%d connect命中=%d gai命中=%d 隧道累计=%d",
+    YTPLogLine("stat: 注入=%d 读字典=%d connect命中=%d gai命中=%d 隧道累计=%d "
+               "sysproxy命中=%d 监听端口=%d 回退上游=%d",
                YTPSessionProxyInjectCount(),
                YTPSessionProxyGetterReads(),
                YTPConnectHitCount(),
                YTPGetAddrInfoHitCount(),
-               YTPLocalProxyTotalCount());
+               YTPLocalProxyTotalCount(),
+               YTPSystemProxyHitCount(),
+               YTPLocalProxyListenerPort(),
+               YTPSystemProxyListenerMissed());
 }
 
 #pragma mark - 调度
@@ -362,6 +366,27 @@ static void ytp_probe_step(int step) {
     }
 
     ytp_probe_heartbeat();
+
+    // v1.8.1 判据：系统代理被问了多少次 vs 我们自己的监听端口收到多少连接。
+    // 这两个数字的关系，直接决定视频这条线还有没有戏：
+    //   查询涨 + 连接涨 → 采纳了，问题在转发，可以继续修；
+    //   查询涨 + 连接 0 → 没采纳（或媒体加载在 mediaplaybackd），进程内无解。
+    {
+        static int sSaidOk = 0, sSaidNo = 0;
+        int q  = YTPSystemProxyHitCount();
+        int lp = YTPLocalProxyTotalCount();
+
+        if (lp > 0 && !sSaidOk) {
+            sSaidOk = 1;
+            YTPLogLine("sysproxy: ✅ 监听端口已收到 %d 条连接 —— 系统代理层被采纳，"
+                       "视频流量确实从这里走", lp);
+        } else if (step >= 2 && lp == 0 && !sSaidNo) {
+            sSaidNo = 1;
+            YTPLogLine("sysproxy: ⚠️ 系统代理被查询 %d 次，但监听端口 0 连接 —— "
+                       "本进程没采纳我们给的系统代理（或媒体加载在 mediaplaybackd 里），"
+                       "进程内这条路走不通", q);
+        }
+    }
 
     // 第 2 轮（约 20 秒）给出「低层到底参没参与」的明确结论。
     // 用户之前每份日志都要靠人肉数 conn 行，这里替他数完。

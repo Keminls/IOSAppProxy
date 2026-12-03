@@ -50,4 +50,17 @@ FOUNDATION_EXPORT int YTPLocalProxyTakeover(int fd,
 FOUNDATION_EXPORT int YTPLocalProxyActiveCount(void);
 FOUNDATION_EXPORT int YTPLocalProxyTotalCount(void);
 
+/// 确保本机监听已启动，返回监听端口号（失败返回 0）。
+///
+/// v1.8.1：系统代理（CFNetworkCopySystemProxySettings）不再直接指向上游代理，
+/// 而是指向这个本机端口。这样视频的每条连接都会先进到我们手里：
+///   · 有连接进来 → 证明 CFNetwork 采纳了系统代理，问题在上游转发，可以修；
+///   · 一条都没进来 → 这条路径不读我们的系统代理（或媒体加载在
+///     mediaplaybackd 进程里），进程内无解，不用再往这里投入。
+/// 只绑定 127.0.0.1，端口由内核分配，不对外暴露。
+FOUNDATION_EXPORT int YTPLocalProxyEnsureListener(void);
+
+/// 监听端口（未启动返回 0）。
+FOUNDATION_EXPORT int YTPLocalProxyListenerPort(void);
+
 NS_ASSUME_NONNULL_END

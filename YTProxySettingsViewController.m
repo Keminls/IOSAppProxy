@@ -637,13 +637,18 @@ static const uint16_t kYTPTestTargetPort   = 443;
             // 隧道层管 Cronet / AVPlayer 的视频 CONNECT。分别显示，
             // 用户能一眼看出是哪一层没生效。
             NSString *layers = [NSString stringWithFormat:
-                @"\n会话层（首页/列表）：%@\n隧道层（视频 CONNECT）：%@\nconnect 命中：%d 次%@",
+                @"\n会话层（首页/列表）：%@\n隧道层（视频 CONNECT）：%@\n系统代理层：%@\nconnect 命中：%d 次%@",
                 (YTPSessionProxyInstalled() && [YTProxyConfig shared].enabled
                  && [YTProxyConfig shared].hookScope > YTP_SCOPE_OFF)
                     ? [NSString stringWithFormat:@"已启用（注入 %d 次 · 读字典 %d 次）",
                        YTPSessionProxyInjectCount(), YTPSessionProxyGetterReads()]
                     : @"未启用",
                 dead ? @"未挂载" : [NSString stringWithFormat:@"已挂载（%@）", summary],
+                (YTPLocalProxyListenerPort() > 0)
+                    ? [NSString stringWithFormat:@"127.0.0.1:%d（被查询 %d 次 · 收到 %d 条）",
+                       YTPLocalProxyListenerPort(), YTPSystemProxyHitCount(),
+                       YTPLocalProxyTotalCount()]
+                    : @"尚未启动（视频请求过系统代理后才会起）",
                 YTPConnectHitCount(),
                 // 0 次是 X 的正常形态，不解释一下会被当成故障
                 (YTPConnectHitCount() == 0 && [YTProxyConfig shared].hookScope > YTP_SCOPE_OFF)

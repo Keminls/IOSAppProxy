@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,9 @@
 typedef struct {
     int                peer;    // 我们这一端（App 那一端已经 dup2 到它的 fd 上）
     BOOL               tcpPair; // 真的 TCP 回环对，还是退回的 AF_UNIX
+    // v1.8.1：这条连接是「我们自己的监听端口收进来的」，不是从 connect
+    // 那里替换来的。监听模式没有原始目标可以 fail-open 回退，失败只能关。
+    BOOL               fromListener;
     struct sockaddr_in origin;  // App 原本要连的本机代理端口（fail-open 用）
     ytp_hook_config    cfg;
 } ytp_lp_job;
@@ -708,6 +712,11 @@ static void *ytp_lp_main(void *arg) {
                            job->tcpPair ? "tcp" : "unix", unixPair);
             }
             close(peer);
+        } else if (job->fromListener) {
+            // 监听模式：这是 CFNetwork 预连接留下的空闲连接，直接关掉即可，
+            // 没有「原来的目标」可以回退。
+            ytp_lp_log("监听：连接空闲 %d 秒后关闭", YTP_LP_FIRST_WAIT);
+            close(peer);
         } else {
             ytp_lp_log("等 %d 秒 App 没发任何数据，原样转发", YTP_LP_FIRST_WAIT);
             ytp_lp_passthrough(job, peer, head, 0, "空闲连接");
@@ -740,7 +749,12 @@ static void *ytp_lp_main(void *arg) {
         } else {
             ytp_lp_note(NO);
             ytp_lp_log("SOCKS5 接管失败，原样转发");
-            ytp_lp_passthrough(job, peer, head, headLen, "SOCKS5 失败");
+            if (job->fromListener) {
+                ytp_lp_log("监听：SOCKS5 接管失败，关闭（无回退目标）");
+                close(peer);
+            } else {
+                ytp_lp_passthrough(job, peer, head, headLen, "SOCKS5 失败");
+            }
         }
         ytp_lp_finish();
         free(job);
@@ -803,10 +817,168 @@ static void *ytp_lp_main(void *arg) {
     }
 
     free(rewrite);
+    if (job->fromListener) {
+        ytp_lp_log("监听：%s，关闭（无回退目标）", parsed ? "上游不通" : "不是代理请求");
+        close(peer);
+        ytp_lp_finish();
+        free(job);
+        return NULL;
+    }
     ytp_lp_passthrough(job, peer, head, headLen, parsed ? "代理不通" : "非代理请求");
     ytp_lp_finish();
     free(job);
     return NULL;
+}
+
+#pragma mark - 真实监听（v1.8.1）
+
+//  为什么还要一个监听端口：
+//
+//  1.8.0 只是把系统代理指向**上游**（192.168.3.9:7890）。CFNetwork 确实来问了
+//  （日志里 8 次），但之后发生了什么我们完全看不见 —— connect 命中 0、
+//  隧道 0，视频依旧失败。三种可能（没采用 / 采用了但上游转发有问题 /
+//  媒体加载根本不在本进程）在日志上长得一模一样。
+//
+//  指向自己的监听端口就把这三者分开了：
+//    · 有连接进来 → CFNetwork 采纳了系统代理，问题在上游转发，我们可修；
+//    · 一条都没有 → 这条路径压根不读我们给的系统代理（或媒体加载在
+//      mediaplaybackd 里），进程内无解，别再往这个方向投入。
+//
+//  顺带的好处：所有走系统代理的 CFNetwork 流量都变成「我们主动建连 + 双向转发」，
+//  不再依赖 connect 槽位（X 上它命中 0）。
+
+static int             gLpListenPort = 0;
+static pthread_mutex_t gLpListenLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *ytp_lp_accept_loop(void *arg) {
+    int lfd = (int)(intptr_t)arg;
+    YTPSetBypassHook(YES);
+
+    for (;;) {
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        int cfd = accept(lfd, (struct sockaddr *)&from, &fl);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            ytp_lp_log("监听：accept 退出（errno=%d）", errno);
+            break;
+        }
+
+        pthread_mutex_lock(&gLpLock);
+        BOOL tooMany = (gLpActive >= YTP_LP_MAX_ACTIVE);
+        if (!tooMany) gLpActive++;
+        pthread_mutex_unlock(&gLpLock);
+        if (tooMany) {
+            ytp_lp_log("监听：并发已满 %d，拒绝新连接", YTP_LP_MAX_ACTIVE);
+            close(cfd);
+            continue;
+        }
+
+        ytp_hook_config cfg;
+        YTPHookConfigSnapshot(&cfg);
+
+        ytp_lp_job *job = (ytp_lp_job *)calloc(1, sizeof(ytp_lp_job));
+        if (!job) { close(cfd); ytp_lp_finish(); continue; }
+        job->peer         = cfd;
+        job->tcpPair      = YES;
+        job->fromListener = YES;
+        job->cfg          = cfg;
+
+        int flags = fcntl(cfd, F_GETFL, 0);
+        if (flags >= 0) fcntl(cfd, F_SETFL, flags & ~O_NONBLOCK);
+        ytp_lp_nosigpipe(cfd);
+
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t th;
+        int rc = pthread_create(&th, &attr, ytp_lp_main, job);
+        pthread_attr_destroy(&attr);
+
+        if (rc != 0) {
+            close(cfd);
+            free(job);
+            ytp_lp_finish();
+            continue;
+        }
+
+        pthread_mutex_lock(&gLpLock);
+        gLpTotal++;
+        pthread_mutex_unlock(&gLpLock);
+    }
+    return NULL;
+}
+
+int YTPLocalProxyEnsureListener(void) {
+    pthread_mutex_lock(&gLpListenLock);
+    if (gLpListenPort > 0) {
+        int p = gLpListenPort;
+        pthread_mutex_unlock(&gLpListenLock);
+        return p;
+    }
+
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    if (!cfg.ready || !cfg.enabled || cfg.scope <= YTP_SCOPE_OFF) {
+        pthread_mutex_unlock(&gLpListenLock);
+        return 0;
+    }
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        pthread_mutex_unlock(&gLpListenLock);
+        return 0;
+    }
+
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family      = AF_INET;
+    sa.sin_port        = htons(0);            // 让内核挑一个空闲端口
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lfd, 64) != 0) {
+        ytp_lp_log("监听：绑定 127.0.0.1 失败（errno=%d），系统代理层退回直连上游", errno);
+        close(lfd);
+        pthread_mutex_unlock(&gLpListenLock);
+        return 0;
+    }
+
+    struct sockaddr_in got;
+    socklen_t gl = sizeof(got);
+    if (getsockname(lfd, (struct sockaddr *)&got, &gl) != 0) {
+        close(lfd);
+        pthread_mutex_unlock(&gLpListenLock);
+        return 0;
+    }
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, ytp_lp_accept_loop, (void *)(intptr_t)lfd);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        close(lfd);
+        pthread_mutex_unlock(&gLpListenLock);
+        return 0;
+    }
+
+    gLpListenPort = (int)ntohs(got.sin_port);
+    pthread_mutex_unlock(&gLpListenLock);
+
+    YTPLogLine("lp: 监听已启动 127.0.0.1:%d（系统代理将指向本端口，视频流量由此接管）",
+               gLpListenPort);
+    return gLpListenPort;
+}
+
+int YTPLocalProxyListenerPort(void) {
+    pthread_mutex_lock(&gLpListenLock);
+    int p = gLpListenPort;
+    pthread_mutex_unlock(&gLpListenLock);
+    return p;
 }
 
 #pragma mark - 接管入口
