@@ -917,6 +917,19 @@ NSURL *YTPMediaRelayWrapURL(NSURL *origin) {
 
     NSString *token = ytp_mr_b64_encode(absolute);
     if (!token.length) return nil;
+
+    // 有些 CDN（典型是 googlevideo）的地址自带一两千字符的签名参数，
+    // base64 之后会把 HTTP 请求行顶到几 KB。超过这个长度就放弃改写、
+    // 退回原地址：宁可这条视频不代理，也不要让播放器拿着一个被中间层
+    // 截断的 URL 去请求。
+    if (token.length > 3000) {
+        if (__sync_fetch_and_sub(&gRewriteLogLeft, 1) > 0) {
+            YTPLogLine("video: 地址过长（%lu 字符），跳过改写 %@",
+                       (unsigned long)token.length, origin.host ?: @"?");
+        }
+        return nil;
+    }
+
     NSString *text = [NSString stringWithFormat:@"http://127.0.0.1:%u/v/%@",
                       (unsigned)gPort, token];
     return [NSURL URLWithString:text];
