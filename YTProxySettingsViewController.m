@@ -5,6 +5,8 @@
 #import "YTProxySettingsViewController.h"
 
 #import <QuartzCore/QuartzCore.h>
+#import <dispatch/dispatch.h>
+#import <stdlib.h>
 
 #import "YTProxyConfig.h"
 #import "YTPGestureController.h"
@@ -422,8 +424,41 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [cfg save];
     YTPHookConfigPublish();
 
-    YTPShowToast([NSString stringWithFormat:@"已保存 %@，重启 App 后生效", cfg.endpointDescription]);
     [self.tableView reloadData];
+
+    // 服务器地址 / 凭证这些改动对「已经建立的连接」无效：
+    // NSURLSession 在 session 建立时就把代理字典固化了，运行期改不了。
+    // 按约定：给一句提示，然后自动关掉 App，重新打开即生效，
+    // 不用再手动上划杀进程。留 1.6 秒看清提示，期间点「取消」可反悔。
+    [self promptRestartAfterSave];
+}
+
+/// 保存后提示并自动关闭 App。
+/// iOS 没有公开 API 让 App 自己退出，exit(0) 是注入 tweak 里唯一可靠的办法：
+/// 进程正常退出（不生成崩溃日志），配置已在上面 [cfg save] 同步落盘。
+- (void)promptRestartAfterSave {
+    __block BOOL cancelled = NO;
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"已保存"
+                                            message:@"代理配置已更新，正在关闭 App，重新打开即可生效。"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *action) {
+        cancelled = YES;
+    }]];
+
+    // 协议 / 范围是从 action sheet 里点进来的：等它 dismiss 完再 present，
+    // 否则会出现「view not in window hierarchy」导致提示根本不显示。
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf presentViewController:sheet animated:YES completion:^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (!cancelled) exit(0);
+            });
+        }];
+    });
 }
 
 - (void)protocolTapped {
@@ -452,7 +487,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
             [c save];
             YTPHookConfigPublish();
             [weakSelf.tableView reloadData];
-            YTPShowToast([NSString stringWithFormat:@"协议已切换为 %@", value == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5"]);
+            // 协议改了，已有 session 的代理字典还是旧协议，必须重启才彻底生效
+            [weakSelf promptRestartAfterSave];
         }]];
     }
 
@@ -493,7 +529,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
             YTPHookConfigPublish();
             YTPHookRescan();
             [weakSelf.tableView reloadData];
-            YTPShowToast([NSString stringWithFormat:@"Hook 范围：%@", YTPHookScopeName(value)]);
+            // Rescan 只能加新槽位、撤不掉已经绑上的，收窄范围必须重启
+            [weakSelf promptRestartAfterSave];
         }]];
     }
 
@@ -602,7 +639,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         [[YTProxyConfig shared] resetToDefaults];
         YTPHookConfigPublish();
         [weakSelf loadFromStore];
-        YTPShowToast(@"已恢复默认设置");
+        [weakSelf promptRestartAfterSave];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 
@@ -876,7 +913,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
                     dead ? @"\n⚠️ 隧道层没挂上：自己建 TCP 的连接拦不到；会话层与视频转发不受影响" : @""];
         }
         case YTPSectionServer:
-            return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。\n⚠️ 保存后需要重启 App 才生效：NSURLSession 的代理字典在 session 建立时就固定下来了，已存在的长连接不会切换。",
+            return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。\n⚠️ 保存后会自动关闭 App：NSURLSession 的代理字典在 session 建立时就固定下来了，已存在的长连接不会切换，重开才生效。",
                     [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP（CONNECT 隧道）" : @"SOCKS5"];
         case YTPSectionAdvanced: {
             NSString *video;
