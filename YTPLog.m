@@ -30,6 +30,33 @@ static pthread_mutex_t gLogLock = PTHREAD_MUTEX_INITIALIZER;
 // 如果默认「无」，这几十毫秒里的崩溃就永久没有记录可查了。
 static volatile int gLevel = YTPLogLevelBasic;
 
+#pragma mark - UTF-8 边界
+
+// vsnprintf 是按字节截断的，长中文行恰好被切断时会把一个多字节字符劈成两半。
+// 写盘前只保留完整的 UTF-8 前缀：宁可少几个字，也不能让读日志的那一侧
+// 因为半个字符把整段判成「编码异常」。
+static size_t ytp_utf8_prefix_len(const char *s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        size_t need;
+        if (c < 0x80)                 need = 1;
+        else if ((c & 0xE0) == 0xC0)  need = 2;
+        else if ((c & 0xF0) == 0xE0)  need = 3;
+        else if ((c & 0xF8) == 0xF0)  need = 4;
+        else break;                              // 非法的起始字节，到此为止
+        if (i + need > len) break;               // 尾部字符不完整
+
+        BOOL complete = YES;
+        for (size_t j = 1; j < need; j++) {
+            if (((unsigned char)s[i + j] & 0xC0) != 0x80) { complete = NO; break; }
+        }
+        if (!complete) break;
+        i += need;
+    }
+    return i;
+}
+
 #pragma mark - 内存缓冲
 
 // 调用前必须已持有锁
@@ -182,6 +209,7 @@ void YTPLogLine(const char *format, ...) {
     va_start(ap, format);
     vsnprintf(body, sizeof(body), format, ap);
     va_end(ap);
+    body[ytp_utf8_prefix_len(body, strlen(body))] = '\0';   // 不把半个汉字写进文件
 
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -354,24 +382,59 @@ NSString *YTPLogTail(NSUInteger maxBytes) {
         NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
         if (fh) {
             unsigned long long size = [fh seekToEndOfFile];
-            NSUInteger want = 0;
             if (size > 0) {
-                want = (maxBytes > 0 && size > maxBytes) ? (NSUInteger)maxBytes : (NSUInteger)size;
-                [fh seekToFileOffset:(unsigned long long)(size - want)];
-            }
-            NSData *data = want ? [fh readDataOfLength:want] : nil;
-            [fh closeFile];
-            if (data.length > 0) {
-                NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-                if (text) return text;
-                return @"（日志编码异常）";
+                NSUInteger want = (maxBytes > 0 && size > maxBytes)
+                    ? (NSUInteger)maxBytes : (NSUInteger)size;
+
+                // 多读 8 字节，再把起点推到第一个换行之后。
+                // 直接从 size-64KB 开始切，切点落在汉字中间时 initWithData 会判定
+                // 整段编码失败 —— 用户看到的就是「日志编码异常」，过一会追加了
+                // 几行、切点挪开了又正常。换行是 ASCII，对齐后必在完整字符边界。
+                NSUInteger back = want + 8;
+                if ((unsigned long long)back > size) back = (NSUInteger)size;
+                [fh seekToFileOffset:(unsigned long long)(size - back)];
+                NSData *data = [fh readDataOfLength:back];
+                [fh closeFile];
+
+                if (data.length > 0) {
+                    const unsigned char *bytes = (const unsigned char *)data.bytes;
+                    NSUInteger len = data.length;
+
+                    const unsigned char *nl = memchr(bytes, '\n', len);
+                    if (nl) {
+                        NSUInteger skip = (NSUInteger)(nl - bytes) + 1;
+                        bytes += skip;
+                        len   -= skip;
+                    } else {
+                        // 尾部不足一行：至少丢掉开头残缺的多字节序列。
+                        while (len > 0 && (bytes[0] & 0xC0) == 0x80) { bytes++; len--; }
+                    }
+
+                    // 结尾停在最后一个换行，避免把写了一半的行算进解码。
+                    if (len > 0) {
+                        NSUInteger keep = len;
+                        while (keep > 0 && bytes[keep - 1] != '\n') keep--;
+                        if (keep > 0) len = keep;
+                    }
+
+                    if (len > 0) {
+                        NSString *text = [[NSString alloc] initWithBytes:bytes
+                                                                   length:len
+                                                                 encoding:NSUTF8StringEncoding];
+                        if (text) return text;
+                    }
+                    // 极端情况（外部程序写坏了文件）：不拿「编码异常」糊住整页，
+                    // 退回内存缓冲，至少能看到本次会话的内容。
+                }
+            } else {
+                [fh closeFile];
             }
         }
     }
 
     NSString *buffered = YTPLogBufferText();
     if (buffered.length > 0) {
-        return [NSString stringWithFormat:@"（日志文件不可写，以下为内存缓冲）\n%@", buffered];
+        return [NSString stringWithFormat:@"（日志文件不可用，以下为内存缓冲）\n%@", buffered];
     }
     return @"（日志尚未建立）";
 }
