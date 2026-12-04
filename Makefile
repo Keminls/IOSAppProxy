@@ -25,7 +25,10 @@ IOSAppProxy_FILES = Tweak.xm \
                     YTPGestureController.m \
                     YTProxySettingsViewController.m
 
+# -Os：体积优先。这个 tweak 绝大部分是字符串/结构体处理，不是浮点密集计算，
+#       -Os 相比默认 -O2 通常小 10~20%，热路径（connect/getaddrinfo）无感。
 IOSAppProxy_CFLAGS = -fobjc-arc \
+                     -Os \
                      -I. \
                      -I$(THEOS_PROJECT_DIR) \
                      -Wno-deprecated-declarations \

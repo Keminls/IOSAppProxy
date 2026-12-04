@@ -340,6 +340,19 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 
 ## 更新记录
 
+### v2.2.3
+
+内部优化，**行为不变**，只是让插件更轻、更省：
+
+- **配置快照热路径零锁**：`YTPHookConfigSnapshot` 原来每条 `connect` / `sendto` /
+  `getaddrinfo` 都进 mutex 复制 500 字节结构体。改成「发布序号 + 线程本地缓存」，
+  配置没变时同线程直接命中 TLS，不进锁、不 memcpy；配置一改（保存设置 / 回前台）
+  序号递增，各线程下次读自动刷新。
+- **读日志只取尾部**：日志页原来把整份日志（上限 512KB）全读进内存再截末 64KB，
+  改成 `NSFileHandle` 直接 seek 到尾部只读需要的字节，打开日志页不再白读 8 倍数据。
+- **编译改 `-Os`**：体积优先，这个 tweak 以字符串 / 结构体处理为主，
+  不是计算密集，热路径无感。
+
 ### v2.2.2
 
 - **日志页滚动不再掉帧**。原来把整份 64KB 文本塞进一个 `UITextView`，TextKit

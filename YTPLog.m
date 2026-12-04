@@ -349,14 +349,23 @@ NSString *YTPLogBufferText(void) {
 NSString *YTPLogTail(NSUInteger maxBytes) {
     NSString *path = YTPLogFilePath();
     if (path) {
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        if (data.length > 0) {
-            if (maxBytes > 0 && data.length > maxBytes) {
-                data = [data subdataWithRange:NSMakeRange(data.length - maxBytes, maxBytes)];
+        // 只读尾部：原来 dataWithContentsOfFile 把整个文件（上限 512KB）读进内存
+        // 再截取末 64KB，日志页每次打开都白读 8 倍的数据。
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+        if (fh) {
+            unsigned long long size = [fh seekToEndOfFile];
+            NSUInteger want = 0;
+            if (size > 0) {
+                want = (maxBytes > 0 && size > maxBytes) ? (NSUInteger)maxBytes : (NSUInteger)size;
+                [fh seekToFileOffset:(unsigned long long)(size - want)];
             }
-            NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            if (text) return text;
-            return @"（日志编码异常）";
+            NSData *data = want ? [fh readDataOfLength:want] : nil;
+            [fh closeFile];
+            if (data.length > 0) {
+                NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                if (text) return text;
+                return @"（日志编码异常）";
+            }
         }
     }
 

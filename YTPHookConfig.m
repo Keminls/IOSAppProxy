@@ -12,6 +12,13 @@
 static ytp_hook_config  gSnapshot;
 static pthread_mutex_t  gSnapshotLock = PTHREAD_MUTEX_INITIALIZER;
 
+// 每条 connect / sendto / getaddrinfo 都要读一次快照，而配置一天也改不了几次。
+// 用「发布序号 + 线程本地副本」让稳态读取完全不进锁：
+//   publish 时 gPublishSeq++（锁内）；读者发现序号没变就直接用本线程缓存。
+static volatile int gPublishSeq = 0;
+static __thread int tSeenSeq = -1;
+static __thread ytp_hook_config tCached;
+
 static void ytp_copy_cstr(char *dst, size_t cap, NSString *src) {
     if (!dst || cap == 0) return;
     const char *s = src.UTF8String;
@@ -41,6 +48,7 @@ void YTPHookConfigPublish(void) {
 
     pthread_mutex_lock(&gSnapshotLock);
     memcpy(&gSnapshot, &snap, sizeof(gSnapshot));
+    gPublishSeq++;
     pthread_mutex_unlock(&gSnapshotLock);
 
     // 日志等级跟着配置走：每次 publish（启动 / 保存设置 / 回前台）都同步一次，
@@ -50,7 +58,19 @@ void YTPHookConfigPublish(void) {
 
 void YTPHookConfigSnapshot(ytp_hook_config *out) {
     if (!out) return;
+
+    // 快路径：本线程缓存的序号与全局一致 → 配置没变，直接拷贝 TLS。
+    // gPublishSeq 用 volatile 读即可：即使偶尔读到旧值，也只是多用一次慢路径，
+    // 不会拿到半写的快照（写入在锁内，慢路径也进同一把锁）。
+    int seq = gPublishSeq;
+    if (seq == tSeenSeq) {
+        memcpy(out, &tCached, sizeof(*out));
+        return;
+    }
+
     pthread_mutex_lock(&gSnapshotLock);
-    memcpy(out, &gSnapshot, sizeof(*out));
+    memcpy(&tCached, &gSnapshot, sizeof(tCached));
+    tSeenSeq = gPublishSeq;                   // 用锁内读到的最新序号，避免重复慢路径
     pthread_mutex_unlock(&gSnapshotLock);
+    memcpy(out, &tCached, sizeof(*out));
 }
