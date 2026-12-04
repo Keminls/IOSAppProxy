@@ -233,6 +233,7 @@ media: AVURLAsset(类方法) → https://video.twimg.com/amplify_video/.../pl/xx
 - **只管 TCP**：原生 UDP 业务（游戏、BT）不代理。HTTP 代理只做 CONNECT 隧道（HTTPS / 任意 TCP 都能穿），不做 absolute-URI 形式的明文转发。
 - **不再依赖 Substrate/ElleKit 加载**：v1.2.0 起不链接 `libsubstrate`，改为运行时 `dlopen` 探测 ElleKit / Substrate / libhooker。找不到 hook 引擎时只打日志、不接管网络，**不会再闪退**。这也顺带解决了「注入器只搬 dylib 不搬依赖 → dyld 找不到 libsubstrate → App 秒退」这个最常见的坑。
 - **密码明文**：prefs plist 里是明文，别截图外发。
+- **体积约 300KB**：arm64e 切片 305KB。拆开看 `__text`（机器码）约 119KB、`__cstring` + `__ustring`（中文提示文案）约 19KB、ObjC 元数据（类名/方法名/类型编码）约 50KB、`__LINKEDIT`（符号表 + 代码签名）约 27KB。大头是**完整的设置界面（UIKit）和五层 hook**，不是可优化的热点。试过 `-Os`（被 Theos 固定追加的 `-O2` 覆盖）、`-Wl,-x`（链接顺序吃掉）、产物 `strip -x`（符号几乎都是导出符号，去不掉），三次实测均无收益，已撤回。源码注释不进二进制，按需求保留。要显著变小只能砍功能（比如去掉可视化设置页），不划算。
 - **系统浏览器里的网页不代理，且无解**：App 把链接交给 Safari（`openURL`）或
   `SFSafariViewController` 之后，页面在 `com.apple.mobilesafari` /
   `com.apple.SafariViewService` 进程里加载，网络也由那个进程发起。
@@ -343,7 +344,7 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 ### v2.3.3
 
 - **启动连不上会提醒，没开代理不提醒**：每次打开 App 都探测一次——代理开着就连得上报「已连接，延迟 Nms」、连不上报「代理连不上 / 地址」，均为 4 秒提示且**不设冷却**；代理没开时启动完全静默，不弹任何提示。后台被系统拉起仍保留 10 分钟冷却（那不是用户在打开 App）。
-- **体积**：链接加 `-Wl,-x` 去掉本地符号表（约 18KB），不影响 hook 与注入。
+- **体积**：试过 `-Wl,-x`（被 Theos 链接顺序吃掉）和产物 `strip -x`（符号几乎都是导出符号，`-x` 不动），实测均无收益，已撤回无效配置。300KB 是这份功能集（完整设置界面 + 五层 hook）的合理体积，详见「已知限制」。
 
 ### v2.3.2
 
