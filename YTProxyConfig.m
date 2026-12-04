@@ -8,6 +8,7 @@
 NSString *const YTPPrefsSuiteName = @"com.ytproxy.prefs";
 NSString *const YTPDefaultHost    = @"192.168.3.9";
 const uint16_t YTPDefaultPort     = 7891;
+NSString *const YTPPresetsKey     = @"presets";
 
 /// 老版本的全局默认值路径：只在 App 自己还没有配置时作为兜底读取。
 static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preferences/com.ytproxy.plist";
@@ -130,6 +131,77 @@ static NSString *const kLegacyGlobalPrefsPath = @"/var/mobile/Library/Preference
 
 - (NSString *)endpointDescription {
     return [NSString stringWithFormat:@"%@:%u", self.host, (unsigned int)self.port];
+}
+
+#pragma mark - 节点预设
+
+- (NSArray<NSDictionary *> *)presets {
+    NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:YTPPrefsSuiteName];
+    NSArray *raw = [ud arrayForKey:YTPPresetsKey];
+    if (![raw isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:raw.count];
+    for (id item in raw) {
+        if ([item isKindOfClass:[NSDictionary class]]) [out addObject:item];
+    }
+    return out;
+}
+
+- (void)writePresets:(NSArray<NSDictionary *> *)presets {
+    NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:YTPPrefsSuiteName];
+    [ud setObject:presets forKey:YTPPresetsKey];
+    [ud synchronize];
+}
+
+- (void)savePresetNamed:(NSString *)name {
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return;
+
+    NSMutableArray *presets = [[self presets] mutableCopy];
+    // 同名覆盖，不重复存
+    NSMutableIndexSet *dup = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < presets.count; i++) {
+        if ([presets[i][@"name"] isEqualToString:trimmed]) [dup addIndex:i];
+    }
+    [presets removeObjectsAtIndexes:dup];
+
+    [presets insertObject:@{ @"name": trimmed,
+                             @"host": _host ?: @"",
+                             @"port": @(_port),
+                             @"username": _username ?: @"",
+                             @"password": _password ?: @"",
+                             @"proxyType": @(_proxyType) }
+                  atIndex:0];
+    [self writePresets:presets];
+}
+
+- (void)deletePresetNamed:(NSString *)name {
+    NSMutableArray *presets = [[self presets] mutableCopy];
+    NSMutableIndexSet *kill = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < presets.count; i++) {
+        if ([presets[i][@"name"] isEqualToString:name]) [kill addIndex:i];
+    }
+    if (kill.count == 0) return;
+    [presets removeObjectsAtIndexes:kill];
+    [self writePresets:presets];
+}
+
+- (BOOL)applyPresetNamed:(NSString *)name {
+    for (NSDictionary *p in [self presets]) {
+        if (![p[@"name"] isEqualToString:name]) continue;
+        @synchronized (self) {
+            NSString *h = [p[@"host"] description];
+            if (h.length == 0) return NO;
+            _host = h;
+            _port = (uint16_t)[p[@"port"] unsignedShortValue];
+            if (_port == 0) _port = YTPDefaultPort;
+            _username   = [p[@"username"] description] ?: @"";
+            _password   = [p[@"password"] description] ?: @"";
+            NSInteger t = [p[@"proxyType"] integerValue];
+            _proxyType  = (t == YTPProxyTypeHTTP) ? YTPProxyTypeHTTP : YTPProxyTypeSOCKS5;
+        }
+        return YES;
+    }
+    return NO;
 }
 
 @end

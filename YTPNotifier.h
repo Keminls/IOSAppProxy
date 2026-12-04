@@ -25,4 +25,9 @@ FOUNDATION_EXPORT void YTPNotifyTweakReady(NSString *serverText);
 /// 配置被关掉 / hook 没装上时的提示（不写通知中心，只弹 toast，且有冷却）
 FOUNDATION_EXPORT void YTPNotifyTweakDisabled(NSString *reason);
 
+/// 代理运行期断开 / 恢复。只在状态真正翻转时提示一次（带冷却，避免抖动刷屏），
+/// 措辞固定为「代理已断开」/「代理已恢复」。任意线程可调。
+FOUNDATION_EXPORT void YTPNotifyProxyDown(void);
+FOUNDATION_EXPORT void YTPNotifyProxyRestored(void);
+
 NS_ASSUME_NONNULL_END

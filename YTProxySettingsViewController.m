@@ -147,6 +147,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 @property (nonatomic, strong) YTPFieldCell *passCell;
 
 @property (nonatomic, copy, nullable) NSString *testResult;
+@property (nonatomic, copy, nullable) NSString *statusSummary;   // 顶部状态卡片的单行摘要
 @property (nonatomic, assign) BOOL testing;
 @property (nonatomic, assign) BOOL notifiedClose;
 
@@ -252,6 +253,19 @@ static const uint16_t kYTPTestTargetPort   = 443;
     self.hostCell = [[YTPFieldCell alloc] initWithName:@"服务器" placeholder:@"IP 或域名，如 192.168.3.9"];
     self.hostCell.field.keyboardType = UIKeyboardTypeURL;
     self.hostCell.field.delegate = self;
+
+    // 右侧「粘贴」：识别剪贴板里的 socks5://host:port / http://host:port，
+    // 自动把协议、地址、端口分别填好，省得手抄。
+    UIButton *paste = [UIButton buttonWithType:UIButtonTypeSystem];
+    [paste setTitle:@"粘贴" forState:UIControlStateNormal];
+    [paste.titleLabel setFont:[UIFont systemFontOfSize:14]];
+    [paste addTarget:self action:@selector(pasteEndpointTapped) forControlEvents:UIControlEventTouchUpInside];
+    [paste sizeToFit];
+    CGRect pf = paste.frame;
+    pf.size.width = MAX(44.0, pf.size.width + 8.0);
+    paste.frame = pf;
+    self.hostCell.field.rightView = paste;
+    self.hostCell.field.rightViewMode = UITextFieldViewModeAlways;
 
     self.portCell = [[YTPFieldCell alloc] initWithName:@"端口" placeholder:@"7891"];
     self.portCell.field.keyboardType = UIKeyboardTypeNumberPad;
@@ -461,6 +475,116 @@ static const uint16_t kYTPTestTargetPort   = 443;
     });
 }
 
+/// 节点预设：点一个直接切换（会自动关 App 使新地址生效），
+/// 或把当前填好的地址存成预设。删除走长按提示，避免误触。
+- (void)presetsTapped {
+    [self.view endEditing:YES];
+    YTProxyConfig *cfg = [YTProxyConfig shared];
+    NSArray<NSDictionary *> *presets = [cfg presets];
+
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"节点预设"
+                                            message:@"选一个立即切换；切换后会自动关闭 App，重开生效。"
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *p in presets) {
+        NSString *name = [p[@"name"] description];
+        NSString *ep = [NSString stringWithFormat:@"%@:%u（%@）",
+                        [p[@"host"] description], [p[@"port"] unsignedShortValue],
+                        [p[@"proxyType"] integerValue] == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5"];
+        [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@ — %@", name, ep]
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            YTProxyConfig *c = [YTProxyConfig shared];
+            if (![c applyPresetNamed:name]) return;
+            [c save];
+            YTPHookConfigPublish();
+            [weakSelf loadFromStore];
+            [weakSelf promptRestartAfterSave];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"把当前地址存为预设…"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        // 等 action sheet dismiss 完再 present，否则会报 view not in hierarchy
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf promptSavePreset]; });
+    }]];
+
+    if (presets.count > 0) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"管理预设（删除）…"
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction *action) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf promptDeletePreset]; });
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptSavePreset {
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"保存为预设"
+                                            message:@"给当前服务器地址起个名字，比如「家里」「公司」。"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"预设名称";
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *name = alert.textFields.firstObject.text;
+        YTProxyConfig *c = [YTProxyConfig shared];
+        // 以输入框里的当前值为准，不要求用户先点「保存」
+        c.host = [weakSelf trimmedText:weakSelf.hostCell.field.text];
+        c.port = (uint16_t)[weakSelf.portCell.field.text integerValue];
+        c.username = weakSelf.userCell.field.text ?: @"";
+        c.password = weakSelf.passCell.field.text ?: @"";
+        if (c.host.length == 0 || c.port == 0) {
+            [weakSelf showAlertWithTitle:@"地址不完整" message:@"先把服务器和端口填好，再存预设。"];
+            return;
+        }
+        [c savePresetNamed:name];
+        // present 会晚于 action sheet 的 dismiss，直接 reload 没问题；
+        // toast 走的是独立 window，也不受影响。
+        [weakSelf.tableView reloadData];
+        YTPShowToast(@"预设已保存");
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)promptDeletePreset {
+    NSArray<NSDictionary *> *presets = [[YTProxyConfig shared] presets];
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"删除预设"
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *p in presets) {
+        NSString *name = [p[@"name"] description];
+        [sheet addAction:[UIAlertAction actionWithTitle:name
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction *action) {
+            [[YTProxyConfig shared] deletePresetNamed:name];
+            [weakSelf.tableView reloadData];
+            YTPShowToast(@"预设已删除");
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)protocolTapped {
     YTProxyConfig *cfg = [YTProxyConfig shared];
     NSInteger current = cfg.proxyType;
@@ -577,6 +701,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
     self.testing = YES;
     self.testResult = @"⏳ 正在连接代理并测出口…";
+    self.statusSummary = @"正在测速…";
     [self.tableView reloadData];
 
     NSString *user = self.userCell.field.text ?: @"";
@@ -595,9 +720,86 @@ static const uint16_t kYTPTestTargetPort   = 443;
             if (!strongSelf) return;
             strongSelf.testing = NO;
             strongSelf.testResult = [NSString stringWithFormat:@"%@\n%@", handshake, info];
+            // 卡片只显示一行：把测速结果里的换行压成空格，长则截断（label 已设截断）
+            NSString *one = [strongSelf.testResult stringByReplacingOccurrencesOfString:@"\n"
+                                                                            withString:@" · "];
+            strongSelf.statusSummary = one.length > 0 ? one : @"测速完成";
             [strongSelf.tableView reloadData];
         });
     });
+}
+
+/// 从剪贴板解析代理地址。支持：
+///   socks5://192.168.3.9:7891
+///   http://user:pass@192.168.3.9:7890
+///   192.168.3.9:7891
+- (void)pasteEndpointTapped {
+    NSString *text = [UIPasteboard generalPasteboard].string;
+    text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length == 0) {
+        [self showAlertWithTitle:@"剪贴板是空的" message:@"先复制一条代理地址再来粘贴。"];
+        return;
+    }
+
+    NSInteger type = -1;
+    NSString *rest = text;
+    NSRange scheme = [text rangeOfString:@"://"];
+    if (scheme.location != NSNotFound) {
+        NSString *s = [[text substringToIndex:scheme.location] lowercaseString];
+        if ([s isEqualToString:@"socks5"] || [s isEqualToString:@"socks"]) {
+            type = YTPProxyTypeSOCKS5;
+        } else if ([s isEqualToString:@"http"] || [s isEqualToString:@"https"]) {
+            type = YTPProxyTypeHTTP;
+        } else {
+            [self showAlertWithTitle:@"不认识的地址" message:@"只支持 socks5:// 或 http:// 开头的代理地址。"];
+            return;
+        }
+        rest = [text substringFromIndex:NSMaxRange(scheme)];
+    }
+
+    // 去掉 user:pass@ 前缀（凭证也一并填上，省得再手输）
+    NSRange at = [rest rangeOfString:@"@" options:NSBackwardsSearch];
+    if (at.location != NSNotFound) {
+        NSString *cred = [rest substringToIndex:at.location];
+        rest = [rest substringFromIndex:at.location + 1];
+        NSRange colon = [cred rangeOfString:@":"];
+        if (colon.location != NSNotFound) {
+            self.userCell.field.text = [cred substringToIndex:colon.location];
+            self.passCell.field.text = [cred substringFromIndex:colon.location + 1];
+        } else {
+            self.userCell.field.text = cred;
+        }
+    }
+
+    // 拆 host:port
+    NSString *host = rest;
+    NSString *port = nil;
+    NSRange lastColon = [rest rangeOfString:@":" options:NSBackwardsSearch];
+    if (lastColon.location != NSNotFound) {
+        NSString *tail = [rest substringFromIndex:lastColon.location + 1];
+        NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
+        BOOL allDigits = tail.length > 0;
+        for (NSUInteger i = 0; i < tail.length; i++) {
+            if (![digits characterIsMember:[tail characterAtIndex:i]]) { allDigits = NO; break; }
+        }
+        if (allDigits) {
+            host = [rest substringToIndex:lastColon.location];
+            port = tail;
+        }
+    }
+    if (host.length == 0 || port.length == 0) {
+        [self showAlertWithTitle:@"地址格式不对" message:@"没识别出 host 和端口，请检查剪贴板内容。"];
+        return;
+    }
+
+    self.hostCell.field.text = host;
+    self.portCell.field.text = port;
+    if (type >= 0) {
+        // 只改内存，等用户点「保存」再统一落盘，避免粘贴了却没保存造成不一致
+        [YTProxyConfig shared].proxyType = type;
+    }
+    [self.tableView reloadData];
+    YTPShowToast([NSString stringWithFormat:@"已粘贴 %@:%@", host, port]);
 }
 
 - (void)clearLogTapped {
@@ -674,8 +876,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case YTPSectionSwitch:   return 1;
-        case YTPSectionServer:   return 5;
+        case YTPSectionSwitch:   return 2;
+        case YTPSectionServer:   return 6;
         case YTPSectionAdvanced: return 5;
         case YTPSectionDiagnose: return 6;
         default:                 return 0;
@@ -694,6 +896,29 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == YTPSectionSwitch) {
+        if (indexPath.row == 0) {
+            // 状态卡片：点一下测速，测完把结果压成一行显示在这里
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                                           reuseIdentifier:nil];
+            BOOL on = self.enabledSwitch.isOn;
+            cell.textLabel.text = on ? @"● 代理已启用" : @"○ 代理已关闭（直连）";
+            cell.textLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+            cell.textLabel.textColor = on ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
+            cell.detailTextLabel.text = self.statusSummary ?: @"点按测速，查看延迟与出口";
+            cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            cell.detailTextLabel.numberOfLines = 1;
+            cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+            if (self.testing) {
+                UIActivityIndicatorView *spinner =
+                    [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+                [spinner startAnimating];
+                cell.accessoryView = spinner;
+            } else {
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            }
+            return cell;
+        }
         YTProxyConfig *cfg = [YTProxyConfig shared];
         NSString *detail = [NSString stringWithFormat:@"%@ · %@",
                             cfg.endpointDescription,
@@ -703,6 +928,26 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
     if (indexPath.section == YTPSectionServer) {
         if (indexPath.row == 0) {
+            YTProxyConfig *cfg = [YTProxyConfig shared];
+            NSArray *presets = [cfg presets];
+            NSString *current = [NSString stringWithFormat:@"%@:%u", cfg.host, (unsigned int)cfg.port];
+            NSString *matched = nil;
+            for (NSDictionary *p in presets) {
+                NSString *ep = [NSString stringWithFormat:@"%@:%u",
+                                [p[@"host"] description], [p[@"port"] unsignedShortValue]];
+                if ([ep isEqualToString:current]) { matched = p[@"name"]; break; }
+            }
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
+                                                           reuseIdentifier:nil];
+            cell.textLabel.font = [UIFont systemFontOfSize:16];
+            cell.textLabel.text = @"节点预设";
+            cell.detailTextLabel.text = matched ?: [NSString stringWithFormat:@"%lu 个已保存", (unsigned long)presets.count];
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+
+        if (indexPath.row == 1) {
             YTProxyConfig *cfg = [YTProxyConfig shared];
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
                                                            reuseIdentifier:nil];
@@ -714,7 +959,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
             return cell;
         }
 
-        switch (indexPath.row - 1) {
+        switch (indexPath.row - 2) {
             case 0:  return self.hostCell;
             case 1:  return self.portCell;
             case 2:  return self.userCell;
@@ -834,8 +1079,17 @@ static const uint16_t kYTPTestTargetPort   = 443;
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
+    if (indexPath.section == YTPSectionSwitch && indexPath.row == 0) {
+        [self testTapped];
+        return;
+    }
+
     if (indexPath.section == YTPSectionServer) {
         if (indexPath.row == 0) {
+            [self presetsTapped];
+            return;
+        }
+        if (indexPath.row == 1) {
             [self protocolTapped];
             return;
         }

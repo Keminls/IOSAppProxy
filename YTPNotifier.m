@@ -14,11 +14,14 @@
 
 static NSString *const kLastReadyKey    = @"ytp.notify.readyAt";
 static NSString *const kLastDisabledKey = @"ytp.notify.disabledAt";
+static NSString *const kProxyStateKey   = @"ytp.notify.proxyState";   // @"down" / @"up"
+static NSString *const kLastProxyStateKey = @"ytp.notify.proxyStateAt";
 
 // 两次提醒之间的最小间隔：YouTube 在后台会被系统反复拉起，不限制会一直响
 static const NSTimeInterval kReadyGap    = 10 * 60;
 static const NSTimeInterval kReadyForegroundGap = 30;
 static const NSTimeInterval kDisabledGap = 10 * 60;
+static const NSTimeInterval kProxyStateGap = 60;   // 断开/恢复提示冷却，防网络抖动来回刷
 
 static NSUserDefaults *ytp_notify_defaults(void) {
     static NSUserDefaults *ud = nil;
@@ -117,6 +120,11 @@ void YTPNotifyTweakReady(NSString *serverText) {
 }
 
 void YTPNotifyTweakDisabled(NSString *reason) {
+    // 用户主动关代理 / 改配置会重置熔断，运行状态回到「正常」，
+    // 否则状态还停在 down，下次真的断开时会被去重逻辑吞掉。
+    NSUserDefaults *ud = ytp_notify_defaults();
+    [ud setObject:@"up" forKey:kProxyStateKey];
+
     if (!ytp_notify_allowed(kLastDisabledKey, kDisabledGap)) return;
     ytp_notify_mark(kLastDisabledKey);
 
@@ -125,4 +133,30 @@ void YTPNotifyTweakDisabled(NSString *reason) {
 
     // 关掉代理是用户自己的选择，不值得弹系统通知，屏幕上提一句就够
     YTPShowToast(text);
+}
+
+/// 断开/恢复共用的状态翻转：只有状态真的变了、且过了冷却才提示。
+/// 状态写在 NSUserDefaults 里，进程重启后也能保持——避免「昨天断开、今天恢复」
+/// 时突然冒出一句莫名其妙的「已恢复」。
+static void ytp_notify_proxy_state(NSString *state, NSString *text) {
+    NSUserDefaults *ud = ytp_notify_defaults();
+    if (!ud) return;
+    NSString *prev = [ud stringForKey:kProxyStateKey];
+    if ([prev isEqualToString:state]) return;        // 同一状态不重复提示（防抖动刷屏）
+    [ud setObject:state forKey:kProxyStateKey];
+    if (!ytp_notify_allowed(kLastProxyStateKey, kProxyStateGap)) return;
+    ytp_notify_mark(kLastProxyStateKey);
+
+    YTPLogLine("notify: %s", text.UTF8String ?: "?");
+    // 断开/恢复只在屏幕上说一句，不发系统通知：这是转瞬即逝的运行态，
+    // 进通知中心反而留下过时信息。
+    YTPShowToast(text);
+}
+
+void YTPNotifyProxyDown(void) {
+    ytp_notify_proxy_state(@"down", @"代理已断开");
+}
+
+void YTPNotifyProxyRestored(void) {
+    ytp_notify_proxy_state(@"up", @"代理已恢复");
 }

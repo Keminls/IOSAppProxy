@@ -78,7 +78,7 @@
 #define YTP_NOTICE_PROBE_HOST "cp.cloudflare.com"
 #define YTP_NOTICE_PROBE_PORT 443
 
-#define YTP_VERSION "2.2.5"
+#define YTP_VERSION "2.3.0"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -401,6 +401,7 @@ static void *ytp_breaker_probe_thread(void *arg) {
         if (ok) {
             ytp_breaker_reset();
             YTPLogLine("connect: 代理已恢复，熔断提前解除");
+            YTPNotifyProxyRestored();
             break;
         }
     }
@@ -410,8 +411,10 @@ static void *ytp_breaker_probe_thread(void *arg) {
 
 static void ytp_breaker_note(BOOL success) {
     BOOL opened = NO;
+    BOOL closed = NO;
     pthread_mutex_lock(&gBreakerLock);
     if (success) {
+        closed = (gCoolUntil > time(NULL));   // 从熔断态恢复，才提示一次
         gFailStreak = 0;
         gCoolUntil  = 0;
     } else {
@@ -424,8 +427,12 @@ static void ytp_breaker_note(BOOL success) {
     }
     pthread_mutex_unlock(&gBreakerLock);
 
+    if (closed) {
+        YTPNotifyProxyRestored();
+    }
     if (opened) {
         YTPLogLine("connect: 连续失败，熔断 120 秒（这期间全部直连，代理恢复后自动解除）");
+        YTPNotifyProxyDown();
         if (!gBreakerProbing) {
             gBreakerProbing = 1;
             pthread_attr_t attr;

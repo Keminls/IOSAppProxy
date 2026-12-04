@@ -51,6 +51,15 @@ FOUNDATION_EXPORT const uint16_t YTPDefaultPort;
 
 + (instancetype)shared;
 
+/// 节点预设：每个元素是 @{ name, host, port, username, password, proxyType }。
+/// 只存「连到哪个代理」，不存开关类设置——切换预设不动用户的开关选择。
+FOUNDATION_EXPORT NSString *const YTPPresetsKey;
+- (NSArray<NSDictionary *> *)presets;
+- (void)savePresetNamed:(NSString *)name;
+- (void)deletePresetNamed:(NSString *)name;
+/// 应用某个预设到内存（不落盘、不 publish），调用方负责 save + publish。
+- (BOOL)applyPresetNamed:(NSString *)name;
+
 /// 从磁盘重新读一遍（构造函数、以及从后台回来时调用）
 - (void)reload;
 /// 落盘
