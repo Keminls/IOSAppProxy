@@ -29,9 +29,8 @@ IOSAppProxy_FILES = Tweak.xm \
 # IOSAppProxy_CFLAGS 里的 -Os 都被覆盖，对最终体积无影响，故不在此设置。
 # __text 约 105KB，文件 272KB 的大头是 ObjC 元数据与段对齐，非编译器选项可调。
 
-# -Wl,-x：链接时去掉本地符号表（约 18KB）。dylib 注入靠的是 Mach-O 结构，
-# 不依赖本地符号，去掉后不影响 hook；只留导出符号供动态链接器用。
-IOSAppProxy_LDFLAGS = -Wl,-x
+# 体积：链接期的 -Wl,-x 会被 Theos 的链接顺序吃掉（实测无效），
+# 真正生效的是 scripts/collect-artifacts.sh 里对最终切片执行 strip -x。
 
 IOSAppProxy_CFLAGS = -fobjc-arc \
                      -I. \

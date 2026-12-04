@@ -61,6 +61,13 @@ while IFS= read -r -d '' f; do
   fi
 done < "$LIST"
 
+# strip 本地符号（约 14–18KB）：Makefile 里的 -Wl,-x 被 Theos 的链接顺序吃掉了，
+# 这里在最终切片上直接 strip -x，只去本地符号、保留导出符号，不影响 dyld 加载与注入。
+for f in "$OUT"/*.dylib; do
+  [ -f "$f" ] || continue
+  strip -x "$f" 2>/dev/null || true
+done
+
 rm -f "$LIST"
 
 ls -1 "$OUT"/*.dylib 2>/dev/null || true
