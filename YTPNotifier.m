@@ -14,13 +14,12 @@
 
 static NSString *const kLastReadyKey    = @"ytp.notify.readyAt";
 static NSString *const kLastDisabledKey = @"ytp.notify.disabledAt";
-static NSString *const kLastUnreachableKey = @"ytp.notify.unreachableAt";
 static NSString *const kProxyStateKey   = @"ytp.notify.proxyState";   // @"down" / @"up"
 static NSString *const kLastProxyStateKey = @"ytp.notify.proxyStateAt";
 
-// 两次提醒之间的最小间隔：YouTube 在后台会被系统反复拉起，不限制会一直响
+// 前台：每次打开 App 都提示，不做冷却（用户要的就是「开代理就报、连不上也报」）。
+// 后台：YouTube 这类 App 会被系统反复拉起，不限制会一直响，所以保留 10 分钟冷却。
 static const NSTimeInterval kReadyGap    = 10 * 60;
-static const NSTimeInterval kReadyForegroundGap = 30;
 static const NSTimeInterval kDisabledGap = 10 * 60;
 static const NSTimeInterval kProxyStateGap = 60;   // 断开/恢复提示冷却，防网络抖动来回刷
 
@@ -100,14 +99,8 @@ void YTPNotifyTweakReady(NSString *serverText) {
         UIApplicationState state = [UIApplication sharedApplication].applicationState;
 
         if (state == UIApplicationStateActive) {
-            // 前台：用户就在看，每次打开都给。只挡 30 秒内的重复
-            // （一次启动可能被触发两遍），不再用 10 分钟冷却 ——
-            // 那本来是给后台反复拉起用的，套在前台会让用户觉得「提示时有时无」。
-            if (!ytp_notify_allowed(kLastReadyKey, kReadyForegroundGap)) {
-                YTPLogLine("notify: 30 秒内已提示过，跳过");
-                return;
-            }
-            ytp_notify_mark(kLastReadyKey);
+            // 前台：每次打开 App 都提示，不设冷却。代理开着连得上报「已连接」，
+            // 连不上报「代理连不上」，用户一眼就知道这次打开代理到底通不通。
             YTPLogLine("notify: %s", ytp_notify_one_line(serverText).UTF8String);
             YTPShowNotice(serverText);      // 屏幕提示，4 秒，看得清
         } else {
@@ -155,11 +148,8 @@ static void ytp_notify_proxy_state(NSString *state, NSString *text) {
 }
 
 /// 启动探测失败：代理明明开着却连不上，必须让用户看见（这正是最该提醒的情况）。
-/// 走 4 秒 notice、30 秒独立冷却，不用 disabled 的 10 分钟冷却。
+/// 走 4 秒 notice，不做冷却 —— 每次打开 App 都照实报一次。
 void YTPNotifyProxyUnreachable(NSString *detail) {
-    if (!ytp_notify_allowed(kLastUnreachableKey, kReadyForegroundGap)) return;
-    ytp_notify_mark(kLastUnreachableKey);
-
     NSString *text = detail.length ? detail : @"代理连不上";
     YTPLogLine("notify: %s", ytp_notify_one_line(text).UTF8String);
     YTPShowNotice(text);
