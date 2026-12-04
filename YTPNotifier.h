@@ -30,4 +30,8 @@ FOUNDATION_EXPORT void YTPNotifyTweakDisabled(NSString *reason);
 FOUNDATION_EXPORT void YTPNotifyProxyDown(void);
 FOUNDATION_EXPORT void YTPNotifyProxyRestored(void);
 
+/// 启动时探测到「代理开着但连不上」的提示。只发屏幕 notice（4 秒），
+/// 用独立的 30 秒冷却，不跟「用户主动关代理」的 10 分钟冷却混用。
+FOUNDATION_EXPORT void YTPNotifyProxyUnreachable(NSString *detail);
+
 NS_ASSUME_NONNULL_END

@@ -14,6 +14,7 @@
 
 static NSString *const kLastReadyKey    = @"ytp.notify.readyAt";
 static NSString *const kLastDisabledKey = @"ytp.notify.disabledAt";
+static NSString *const kLastUnreachableKey = @"ytp.notify.unreachableAt";
 static NSString *const kProxyStateKey   = @"ytp.notify.proxyState";   // @"down" / @"up"
 static NSString *const kLastProxyStateKey = @"ytp.notify.proxyStateAt";
 
@@ -151,6 +152,17 @@ static void ytp_notify_proxy_state(NSString *state, NSString *text) {
     // 断开/恢复只在屏幕上说一句，不发系统通知：这是转瞬即逝的运行态，
     // 进通知中心反而留下过时信息。
     YTPShowToast(text);
+}
+
+/// 启动探测失败：代理明明开着却连不上，必须让用户看见（这正是最该提醒的情况）。
+/// 走 4 秒 notice、30 秒独立冷却，不用 disabled 的 10 分钟冷却。
+void YTPNotifyProxyUnreachable(NSString *detail) {
+    if (!ytp_notify_allowed(kLastUnreachableKey, kReadyForegroundGap)) return;
+    ytp_notify_mark(kLastUnreachableKey);
+
+    NSString *text = detail.length ? detail : @"代理连不上";
+    YTPLogLine("notify: %s", ytp_notify_one_line(text).UTF8String);
+    YTPShowNotice(text);
 }
 
 void YTPNotifyProxyDown(void) {

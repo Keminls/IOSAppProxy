@@ -78,7 +78,7 @@
 #define YTP_NOTICE_PROBE_HOST "cp.cloudflare.com"
 #define YTP_NOTICE_PROBE_PORT 443
 
-#define YTP_VERSION "2.3.2"
+#define YTP_VERSION "2.3.3"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -1505,10 +1505,8 @@ static void ytp_install_body(void) {
             ytp_hook_config c;
             YTPHookConfigSnapshot(&c);
             if (!c.launchNotice) return;      // 用户关掉了启动提示，连失败提示也不发
-            if (!(c.enabled && c.scope > YTP_SCOPE_OFF)) {
-                if (c.ready) YTPNotifyTweakDisabled(@"代理开关是关的");
-                return;
-            }
+            // 代理没开是用户自己的选择，不提示（用户明确要求：没开就别弹）。
+            if (!(c.enabled && c.scope > YTP_SCOPE_OFF)) return;
 
             // 提示只说一件事：**连到哪儿、多快**。
             // 以前这里堆「会话层已启用 · 隧道层 N 处」，那是给自己看的；
@@ -1537,7 +1535,7 @@ static void ytp_install_body(void) {
                     YTPHookConfigSnapshot(&c2);
                     if (!c2.launchNotice) return;
                     if (ms >= 0) YTPNotifyTweakReady(msg);
-                    else         YTPNotifyTweakDisabled(msg);
+                    else         YTPNotifyProxyUnreachable(msg);
                 });
             });
         });
