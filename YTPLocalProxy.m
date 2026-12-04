@@ -10,6 +10,7 @@
 #import "YTPTunnel.h"
 
 #include <arpa/inet.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -848,22 +849,72 @@ static void *ytp_lp_main(void *arg) {
 //  顺带的好处：所有走系统代理的 CFNetwork 流量都变成「我们主动建连 + 双向转发」，
 //  不再依赖 connect 槽位（X 上它命中 0）。
 
-static int             gLpListenPort = 0;
+static int             gLpListenFD   = -1;   // -1 = 当前没有可用监听，等自愈线程重建
+static int             gLpListenPort = 0;    // 与 gLpListenFD 同生共死
+static int             gLpPrefPort   = 0;    // 上次用过的端口：重建时优先绑回同一个
+static int64_t         gLpNextTryAt  = 0;    // bind 失败冷却，别每条连接都撞一次
 static pthread_mutex_t gLpListenLock = PTHREAD_MUTEX_INITIALIZER;
+
+// 哪些 accept 错误该重试。
+//
+// v2.1.0 之前只要 errno != EINTR 就 break —— 而锁屏 / 唤醒、Wi-Fi 重连、
+// 内存告警这些场景内核回的是 ECONNABORTED / EMFILE / ENOBUFS 这类**临时**
+// 错误。break 之后 accept 线程永久退出，但 gLpListenPort 还留着、
+// 系统代理（CFNetworkCopySystemProxySettings）还指着这个端口，
+// 于是之后每条请求都 ECONNREFUSED —— 表现就是「锁屏回来代理全挂，
+// 必须重启 App 才能恢复」。
+static BOOL ytp_lp_accept_retryable(int e) {
+    switch (e) {
+        case EINTR:
+        case ECONNABORTED:
+        case EPROTO:
+        case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+        case EMFILE:
+        case ENFILE:
+        case ENOBUFS:
+        case ENOMEM:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+/// 套接字是否仍在 LISTEN 态。锁屏唤醒后内核偶尔会把它悄悄收掉，
+/// 这时 FD 看着是好的、accept 却永远等不到连接，只能靠这个判断。
+static BOOL ytp_lp_fd_listening(int fd) {
+    int accepting = 0;
+    socklen_t sl = sizeof(accepting);
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &sl) != 0) return NO;
+    return accepting ? YES : NO;
+}
 
 static void *ytp_lp_accept_loop(void *arg) {
     int lfd = (int)(intptr_t)arg;
     YTPSetBypassHook(YES);
+
+    useconds_t backoff = 20 * 1000;          // 20ms 起步，最多 200ms，别空转烧 CPU
 
     for (;;) {
         struct sockaddr_in from;
         socklen_t fl = sizeof(from);
         int cfd = accept(lfd, (struct sockaddr *)&from, &fl);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
-            ytp_lp_log("监听：accept 退出（errno=%d）", errno);
+            int e = errno;
+            if (ytp_lp_accept_retryable(e)) {
+                // 临时错误：睡一下接着收。但如果套接字已经不在监听态，
+                // 重试一万次也没用，直接走下面的收尾逻辑让自愈线程重建。
+                if (!ytp_lp_fd_listening(lfd)) break;
+                usleep(backoff);
+                if (backoff < 200 * 1000) backoff *= 2;
+                continue;
+            }
+            ytp_lp_log("监听：accept 出错（errno=%d），交给自愈线程重建", e);
             break;
         }
+        backoff = 20 * 1000;
 
         pthread_mutex_lock(&gLpLock);
         BOOL tooMany = (gLpActive >= YTP_LP_MAX_ACTIVE);
@@ -907,51 +958,66 @@ static void *ytp_lp_accept_loop(void *arg) {
         gLpTotal++;
         pthread_mutex_unlock(&gLpLock);
     }
+
+    // 收尾：标记「待重建」，然后由**自己**关掉这个 fd。
+    // 谁 open 谁 close —— 自愈线程绝不碰别人的 fd，
+    // 否则 fd 号被内核复用后会误关一条正在传数据的连接。
+    pthread_mutex_lock(&gLpListenLock);
+    if (gLpListenFD == lfd) {
+        gLpListenFD   = -1;
+        gLpListenPort = 0;
+    }
+    pthread_mutex_unlock(&gLpListenLock);
+    close(lfd);
     return NULL;
 }
 
-int YTPLocalProxyEnsureListener(void) {
-    pthread_mutex_lock(&gLpListenLock);
-    if (gLpListenPort > 0) {
-        int p = gLpListenPort;
-        pthread_mutex_unlock(&gLpListenLock);
-        return p;
+// 持 gLpListenLock 调用。优先绑回上次的端口：
+// CFNetwork / 系统代理可能已经缓存了 127.0.0.1:<port>，换端口等于让缓存全失效。
+static int ytp_lp_open_listener_locked(void) {
+    int candidates[2];
+    int nCand = 0;
+    if (gLpPrefPort > 0) candidates[nCand++] = gLpPrefPort;
+    candidates[nCand++] = 0;                 // 兜底：让内核挑一个
+
+    int lfd = -1, port = 0;
+    int lastErrno = 0;
+
+    for (int i = 0; i < nCand; i++) {
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s < 0) { lastErrno = errno; continue; }
+
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_port        = htons((uint16_t)candidates[i]);
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+        if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(s, 64) != 0) {
+            lastErrno = errno;
+            close(s);
+            continue;
+        }
+
+        struct sockaddr_in got;
+        socklen_t gl = sizeof(got);
+        if (getsockname(s, (struct sockaddr *)&got, &gl) != 0) {
+            lastErrno = errno;
+            close(s);
+            continue;
+        }
+
+        lfd  = s;
+        port = (int)ntohs(got.sin_port);
+        break;
     }
 
-    ytp_hook_config cfg;
-    YTPHookConfigSnapshot(&cfg);
-    if (!cfg.ready || !cfg.enabled || cfg.scope <= YTP_SCOPE_OFF) {
-        pthread_mutex_unlock(&gLpListenLock);
-        return 0;
-    }
-
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
-        pthread_mutex_unlock(&gLpListenLock);
-        return 0;
-    }
-
-    int one = 1;
-    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family      = AF_INET;
-    sa.sin_port        = htons(0);            // 让内核挑一个空闲端口
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(lfd, 64) != 0) {
-        ytp_lp_log("监听：绑定 127.0.0.1 失败（errno=%d），系统代理层退回直连上游", errno);
-        close(lfd);
-        pthread_mutex_unlock(&gLpListenLock);
-        return 0;
-    }
-
-    struct sockaddr_in got;
-    socklen_t gl = sizeof(got);
-    if (getsockname(lfd, (struct sockaddr *)&got, &gl) != 0) {
-        close(lfd);
-        pthread_mutex_unlock(&gLpListenLock);
+        gLpNextTryAt = (int64_t)time(NULL) + 3;
+        ytp_lp_log("监听：绑定 127.0.0.1 失败（errno=%d），3 秒后重试", lastErrno);
         return 0;
     }
 
@@ -963,16 +1029,99 @@ int YTPLocalProxyEnsureListener(void) {
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         close(lfd);
+        gLpNextTryAt = (int64_t)time(NULL) + 3;
+        ytp_lp_log("监听：accept 线程起不来（rc=%d），3 秒后重试", rc);
+        return 0;
+    }
+
+    gLpListenFD   = lfd;
+    gLpListenPort = port;
+    gLpPrefPort   = port;
+    gLpNextTryAt  = 0;
+    YTPLogDebug("lp: 监听已启动 127.0.0.1:%d（系统代理将指向本端口，视频流量由此接管）", port);
+    return port;
+}
+
+int YTPLocalProxyEnsureListener(void) {
+    pthread_mutex_lock(&gLpListenLock);
+    if (gLpListenFD >= 0) {
+        int p = gLpListenPort;
+        pthread_mutex_unlock(&gLpListenLock);
+        return p;
+    }
+
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    if (!cfg.ready || !cfg.enabled || cfg.scope <= YTP_SCOPE_OFF) {
+        pthread_mutex_unlock(&gLpListenLock);
+        return 0;
+    }
+    if (gLpNextTryAt > (int64_t)time(NULL)) {
         pthread_mutex_unlock(&gLpListenLock);
         return 0;
     }
 
-    gLpListenPort = (int)ntohs(got.sin_port);
+    int p = ytp_lp_open_listener_locked();
     pthread_mutex_unlock(&gLpListenLock);
+    return p;
+}
 
-    YTPLogDebug("lp: 监听已启动 127.0.0.1:%d（系统代理将指向本端口，视频流量由此接管）",
-               gLpListenPort);
-    return gLpListenPort;
+int YTPLocalProxyHeal(void) {
+    pthread_mutex_lock(&gLpListenLock);
+
+    if (gLpListenFD >= 0) {
+        if (ytp_lp_fd_listening(gLpListenFD)) {
+            int p = gLpListenPort;
+            pthread_mutex_unlock(&gLpListenLock);
+            return p;
+        }
+        // 套接字还在，但已经不在监听态：shutdown 把阻塞在 accept 上的线程
+        // 踢醒，让它自己 close 并把状态标记成「待重建」。
+        int port = gLpListenPort;
+        int fd   = gLpListenFD;
+        pthread_mutex_unlock(&gLpListenLock);
+
+        YTPLogLine("监听：127.0.0.1:%d 已失效，正在重建（锁屏/唤醒后常见）", port);
+        shutdown(fd, SHUT_RDWR);
+        usleep(50 * 1000);                    // 等 accept 线程收尾，否则同端口绑不上
+        return YTPLocalProxyEnsureListener();
+    }
+
+    pthread_mutex_unlock(&gLpListenLock);
+    return YTPLocalProxyEnsureListener();
+}
+
+// 看护线程：每 6 秒看一眼，只有「没有监听」时才真的做事（一次判断，零系统调用）。
+// 有了它，accept 线程无论因为什么原因退出，端口最多 6 秒后自己回来，
+// 不用再让用户重启 App。
+void YTPLocalProxyWatchStart(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_t q = dispatch_queue_create("com.ytproxy.listen.watch",
+                                                   DISPATCH_QUEUE_SERIAL);
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, 6ull * NSEC_PER_SEC),
+                                  6ull * NSEC_PER_SEC,
+                                  2ull * NSEC_PER_SEC);
+        dispatch_source_set_event_handler(timer, ^{
+            ytp_hook_config cfg;
+            YTPHookConfigSnapshot(&cfg);
+            if (!cfg.ready || !cfg.enabled || cfg.scope <= YTP_SCOPE_OFF) return;
+
+            pthread_mutex_lock(&gLpListenLock);
+            BOOL need = (gLpListenFD < 0);
+            pthread_mutex_unlock(&gLpListenLock);
+            if (!need) return;
+
+            int p = YTPLocalProxyEnsureListener();
+            if (p > 0) {
+                YTPLogLine("监听：已自动重建 127.0.0.1:%d（系统代理层恢复）", p);
+            }
+        });
+        dispatch_resume(timer);
+        // 故意不持有 timer：dispatch_resume 之后由 GCD 持有，进程活着它就一直转。
+    });
 }
 
 int YTPLocalProxyListenerPort(void) {

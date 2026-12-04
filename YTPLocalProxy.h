@@ -63,4 +63,12 @@ FOUNDATION_EXPORT int YTPLocalProxyEnsureListener(void);
 /// 监听端口（未启动返回 0）。
 FOUNDATION_EXPORT int YTPLocalProxyListenerPort(void);
 
+/// 自愈：检查监听是否还活着，没有就重建（端口尽量沿用原来的）。
+/// 锁屏 / 唤醒、Wi-Fi 重连之后调用。返回当前可用的监听端口，0 表示没起来。
+FOUNDATION_EXPORT int YTPLocalProxyHeal(void);
+
+/// 启动看护线程：每 6 秒确认一次监听还在，断了自动重建。
+/// 只做一次判断，正常情况下不产生任何系统调用。
+FOUNDATION_EXPORT void YTPLocalProxyWatchStart(void);
+
 NS_ASSUME_NONNULL_END

@@ -893,11 +893,32 @@ static void *ytp_mr_client_thread(void *argument) {
 
 static void *ytp_mr_accept_loop(void *argument) {
     (void)argument;
+
+    pthread_mutex_lock(&gLock);
+    int lfd = gListenFD;
+    pthread_mutex_unlock(&gLock);
+
     @autoreleasepool {
         for (;;) {
-            int fd = accept(gListenFD, NULL, NULL);
+            int fd = accept(lfd, NULL, NULL);
             if (fd < 0) {
-                if (errno == EINTR) continue;
+                int e = errno;
+                if (e == EINTR) continue;
+
+                // 套接字本身没了（EBADF / ENOTSOCK / EINVAL）：继续对同一个
+                // 死 fd 空转只会 20 次/秒白烧 CPU，而且端口永久不可用。
+                // 标记待重建，下一次 EnsureStarted 会重新绑定（端口不变）。
+                if (e == EBADF || e == ENOTSOCK || e == EINVAL) {
+                    pthread_mutex_lock(&gLock);
+                    if (gListenFD == lfd) {
+                        close(gListenFD);
+                        gListenFD = -1;
+                    }
+                    pthread_mutex_unlock(&gLock);
+                    YTPLogLine("video: 本地服务监听失效（errno=%d），下次播放时重建", e);
+                    break;
+                }
+
                 usleep(50 * 1000);
                 continue;
             }
@@ -933,30 +954,41 @@ static BOOL ytp_mr_ensure_started(void) {
 
     if (!gSlots) gSlots = dispatch_semaphore_create(kYTPMRMaxClients);
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        gNextStartAttemptNs = now + 5LL * NSEC_PER_SEC;
-        pthread_mutex_unlock(&gLock);
-        YTPLogLine("video: 本地服务建 socket 失败 errno=%d", errno);
-        return NO;
-    }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
     address.sin_len = (uint8_t)sizeof(address);
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = 0;                       // 端口交给内核
 
-    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
-        listen(fd, 64) < 0) {
-        int saved = errno;
-        close(fd);
+    // 重建时优先绑回原来的端口：已经交给 AVPlayer 的 m3u8 / 分片地址里
+    // 写死了 127.0.0.1:<老端口>，换端口等于让正在播的流全部 404。
+    // 每次尝试都建新 socket —— 同一个 fd 上 bind 失败后不能换端口再绑。
+    int fd = -1;
+    int lastErrno = 0;
+    uint16_t wantPorts[2] = { gPort, 0 };
+    int nWant = (gPort > 0) ? 2 : 1;
+    for (int i = 0; i < nWant; i++) {
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s < 0) { lastErrno = errno; continue; }
+
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        address.sin_port = htons(wantPorts[i]);
+
+        if (bind(s, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+            listen(s, 64) != 0) {
+            lastErrno = errno;
+            close(s);
+            continue;
+        }
+        fd = s;
+        break;
+    }
+
+    if (fd < 0) {
         gNextStartAttemptNs = now + 5LL * NSEC_PER_SEC;
         pthread_mutex_unlock(&gLock);
-        YTPLogLine("video: 本地服务 bind/listen 失败 errno=%d", saved);
+        YTPLogLine("video: 本地服务 bind/listen 失败 errno=%d", lastErrno);
         return NO;
     }
 

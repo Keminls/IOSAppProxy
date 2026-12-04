@@ -233,6 +233,18 @@ media: AVURLAsset(类方法) → https://video.twimg.com/amplify_video/.../pl/xx
 - **只管 TCP**：原生 UDP 业务（游戏、BT）不代理。HTTP 代理只做 CONNECT 隧道（HTTPS / 任意 TCP 都能穿），不做 absolute-URI 形式的明文转发。
 - **不再依赖 Substrate/ElleKit 加载**：v1.2.0 起不链接 `libsubstrate`，改为运行时 `dlopen` 探测 ElleKit / Substrate / libhooker。找不到 hook 引擎时只打日志、不接管网络，**不会再闪退**。这也顺带解决了「注入器只搬 dylib 不搬依赖 → dyld 找不到 libsubstrate → App 秒退」这个最常见的坑。
 - **密码明文**：prefs plist 里是明文，别截图外发。
+- **系统浏览器里的网页不代理，且无解**：App 把链接交给 Safari（`openURL`）或
+  `SFSafariViewController` 之后，页面在 `com.apple.mobilesafari` /
+  `com.apple.SafariViewService` 进程里加载，网络也由那个进程发起。
+  TrollFools / 自签注入只往**一个** App 的 Mach-O 里写 `LC_LOAD_DYLIB`，
+  那两个进程里没有我们的代码，hook 自然不存在。
+  唯一的完整解法是**系统级代理**（VPN / Shadowrocket / Clash 的 TUN 或全局模式）。
+  越狱 + 用 deb 安装时，可把下面两个 bundle 加进 `IOSAppProxy.plist` 的 `Bundles`，
+  让 dylib 也进那两个进程（进去之后各自还有一份独立配置，要在 Safari 里
+  双指长按打开设置并自己启用）：
+  `com.apple.mobilesafari`、`com.apple.SafariViewService`。
+  日志里带 `ext:` 的行就是被交出去的那些链接。
+
 
 ## 兼容性
 
@@ -327,6 +339,26 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 连不上按这个顺序查：手机能否直连代理（`nc -vz 192.168.3.9 7891`）→ 代理是否允许局域网接入（Clash 系注意"允许局域网连接"开关）→ 是否只监听 127.0.0.1 → 改完配置有没有杀掉 App 重开（已建立的连接不会迁移）。
 
 ## 更新记录
+
+### v2.2.0
+
+这一版修两件「明明配好了，用着用着就不行」的事。
+
+- **锁屏回来代理失效 → 修了**。根因是系统代理层的本机监听 `accept()` 只要遇到
+  `errno != EINTR` 就 `break`，而锁屏 / 唤醒、Wi-Fi 重连、内存告警时内核回的正是
+  `ECONNABORTED` / `EMFILE` / `ENOBUFS` 这类**临时**错误。线程一退，端口号还留着、
+  系统代理还指着它，之后每条请求都是 `ECONNREFUSED` —— 只能重启 App。
+  现在临时错误一律退避重试（20→200 ms），只有套接字真的没了才退出，并交给
+  **看护线程每 6 秒检查、断了自动重建**（优先绑回原端口，避免 CFNetwork 缓存的
+  端口失效）。视频转发的本地服务同样补上了「死 fd 空转」的判断。
+- **回到前台自愈**：监听 `UIApplicationDidBecomeActiveNotification`，做四件事 ——
+  重读配置、清代理 DNS 缓存（换网后代理域名可能解析到新 IP）、重置熔断、
+  检查并重建监听。熔断本身也加了看护：熔断期间每 8 秒空探一次代理端口，
+  通了立刻解除，不再白等 120 秒。
+- **外链探针（只记日志，不代理）**：`openURL` 被调用时记一行
+  `ext: openURL → host/path（系统浏览器，独立进程，不走本代理）`。
+  App 里那种「唤起 Safari 打开的网页」跑在 `SafariViewService` / `mobilesafari`
+  进程里，注入宿主 App 的 dylib 到不了那边 —— 这是进程边界，见「已知限制」。
 
 ### v2.1.0
 

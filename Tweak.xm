@@ -30,6 +30,7 @@
 #import <UIKit/UIKit.h>
 
 #import <dlfcn.h>
+#import <dispatch/dispatch.h>
 #import <mach/mach.h>
 #import <mach/vm_map.h>
 #import <mach-o/dyld.h>
@@ -43,6 +44,7 @@
 #import "YTProxyConfig.h"
 #import "YTPGestureController.h"
 #import "YTPHookConfig.h"
+#import "YTPLinkProbe.h"
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
 #import "YTPNotifier.h"
@@ -76,7 +78,7 @@
 #define YTP_NOTICE_PROBE_HOST "cp.cloudflare.com"
 #define YTP_NOTICE_PROBE_PORT 443
 
-#define YTP_VERSION "2.1.0"
+#define YTP_VERSION "2.2.0"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -348,6 +350,10 @@ static void ytp_addr_text(const struct sockaddr *addr, char *out, size_t cap) {
 // 代理「连得上但握手失败」或者「压根不通」时，原来的逻辑是每条连接都等满 3 秒
 // 再回落直连。App 启动阶段几十条连接叠加起来就是几十秒白屏。
 // 连续失败 5 次就熔断 2 分钟，期间所有连接直接直连，成功一次立刻恢复。
+// （下面两个函数定义在「代理地址解析」一节，这里先声明给熔断看护线程用）
+static BOOL ytp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in *out);
+static void ytp_dns_cache_clear(void);
+
 static pthread_mutex_t gBreakerLock   = PTHREAD_MUTEX_INITIALIZER;
 static int             gFailStreak    = 0;
 static time_t          gCoolUntil     = 0;
@@ -360,7 +366,50 @@ static BOOL ytp_breaker_open(void) {
     return open;
 }
 
+static void ytp_breaker_reset(void) {
+    pthread_mutex_lock(&gBreakerLock);
+    gFailStreak = 0;
+    gCoolUntil  = 0;
+    pthread_mutex_unlock(&gBreakerLock);
+}
+
+// 熔断期间看护线程：每 8 秒空探一次代理端口，通了就立刻解除。
+//
+// 不这么做的话，熔断的 120 秒里所有连接都直连 —— 对用户来说就是
+// 「代理还在，但一点没生效」。代理其实 5 秒就恢复了，却要白等两分钟。
+static volatile int gBreakerProbing = 0;
+
+static void *ytp_breaker_probe_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 60; i++) {                 // 最多看护 8 分钟
+        usleep(8 * 1000 * 1000);
+        if (!ytp_breaker_open()) break;
+
+        ytp_hook_config cfg;
+        YTPHookConfigSnapshot(&cfg);
+        if (!cfg.ready || !cfg.enabled) break;
+
+        struct sockaddr_in paddr;
+        if (!ytp_resolve_proxy(&cfg, &paddr)) continue;
+
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        BOOL ok = ytp_connect_timeout(fd, (struct sockaddr *)&paddr, sizeof(paddr), 2);
+        if (!ok) ytp_dns_cache_clear();             // 可能是代理换了地址，下次重解析
+        close(fd);
+
+        if (ok) {
+            ytp_breaker_reset();
+            YTPLogLine("connect: 代理已恢复，熔断提前解除");
+            break;
+        }
+    }
+    gBreakerProbing = 0;
+    return NULL;
+}
+
 static void ytp_breaker_note(BOOL success) {
+    BOOL opened = NO;
     pthread_mutex_lock(&gBreakerLock);
     if (success) {
         gFailStreak = 0;
@@ -370,10 +419,25 @@ static void ytp_breaker_note(BOOL success) {
         if (gFailStreak >= 5) {
             gFailStreak = 0;
             gCoolUntil  = time(NULL) + 120;
-            YTPLogLine("connect: 连续失败，熔断 120 秒（这期间全部直连）");
+            opened = YES;
         }
     }
     pthread_mutex_unlock(&gBreakerLock);
+
+    if (opened) {
+        YTPLogLine("connect: 连续失败，熔断 120 秒（这期间全部直连，代理恢复后自动解除）");
+        if (!gBreakerProbing) {
+            gBreakerProbing = 1;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_t th;
+            if (pthread_create(&th, &attr, ytp_breaker_probe_thread, NULL) != 0) {
+                gBreakerProbing = 0;
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
 }
 
 // ---- 代理地址解析（带缓存）----
@@ -383,6 +447,15 @@ static pthread_mutex_t gProxyDnsLock = PTHREAD_MUTEX_INITIALIZER;
 static char            gProxyDnsHost[128] = {0};
 static struct in_addr  gProxyDnsAddr;
 static time_t          gProxyDnsAt = 0;
+
+/// 唤醒 / 熔断后清一次：手机换网（Wi-Fi ↔ 蜂窝、换了 SSID）时，
+/// 代理域名对应的局域网 IP 可能已经变了，留着 60 秒的旧缓存等于一直连错地址。
+static void ytp_dns_cache_clear(void) {
+    pthread_mutex_lock(&gProxyDnsLock);
+    gProxyDnsHost[0] = '\0';
+    gProxyDnsAt      = 0;
+    pthread_mutex_unlock(&gProxyDnsLock);
+}
 
 static BOOL ytp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in *out) {
     memset(out, 0, sizeof(*out));
@@ -1496,6 +1569,60 @@ static void ytp_schedule_install_after(double delay, const char *why) {
     });
 }
 
+#pragma mark - 唤醒自愈
+
+//  iOS 锁屏 = 进程挂起。唤醒回来之后有三件事不会自己恢复：
+//
+//    1. 老的 TCP 连接全死了。代理那头几十秒没心跳早就收了，而 App 还拿着
+//       这些 fd 当有效连接复用 —— 请求发出去没有响应，看起来就是「代理挂了」。
+//    2. 手机可能换了网络（Wi-Fi → 蜂窝、换了个 SSID）。代理如果填的是域名，
+//       缓存里的 IP 已经作废。
+//    3. 本机监听套接字可能被内核悄悄收走，accept 线程退出而端口号还留着。
+//
+//  这里统一做四件事：重读配置、清代理 DNS 缓存、重置熔断、检查并重建监听。
+//  监听重建放后台队列 —— 要 bind、要起线程，不该占主线程。
+static void ytp_install_wake_observer(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+        // 重读配置：用户可能在设置里改过，或者 App 在后台被系统回收过状态
+        [[YTProxyConfig shared] reload];
+        YTPHookConfigPublish();
+        ytp_dns_cache_clear();
+        ytp_breaker_reset();
+
+        dispatch_async(ytp_work_queue(), ^{
+            int port = YTPLocalProxyHeal();
+
+            // 唤醒后立刻量一次代理：这一行能直接把责任分清 ——
+            // 代理可用而 App 还是打不开，问题在 App 自己的连接池；
+            // 代理连不上，问题在网络/代理那头，跟我们这层无关。
+            ytp_hook_config c;
+            YTPHookConfigSnapshot(&c);
+            if (c.ready && c.enabled && c.host[0]) {
+                char err[96] = {0};
+                double ms = YTPProbeOnce(c.host, c.port, c.type,
+                                         YTP_NOTICE_PROBE_HOST, YTP_NOTICE_PROBE_PORT,
+                                         2.0, err, sizeof(err));
+                if (ms >= 0) {
+                    YTPLogLine("wake: 回到前台，监听=%d，代理可用（%.0f ms）", port, ms);
+                } else {
+                    YTPLogLine("wake: 回到前台，监听=%d，代理连不上（%s:%u %s）",
+                               port, c.host, (unsigned int)c.port, err);
+                }
+            } else {
+                YTPLogDebug("wake: 回到前台，监听=%d（代理未启用）", port);
+            }
+        });
+    }];
+}
+
 __attribute__((constructor)) static void ytp_init(void) {
     // 日志等级必须在第一行之前定下来：用户选「无」时，连启动面包屑都不该写。
     // 这里读一次 NSUserDefaults —— 和下面 #else 分支里 ctor 同步 publish 是同一件事，
@@ -1553,6 +1680,24 @@ __attribute__((constructor)) static void ytp_init(void) {
             YTPMediaRelayInstall();
         } @catch (NSException *e) {
             YTPLogLine("ctor: 视频转发安装异常 %s", e.reason.UTF8String ?: "?");
+        }
+
+        // ⑤ 唤醒自愈 + 监听看护。
+        //    锁屏会把进程挂起，唤醒后三件事不会自己恢复：
+        //      · 老的 TCP 连接已经死了（代理那头早把连接收了）
+        //      · 手机可能换了网络，代理域名对应的 IP 变了
+        //      · 本机监听套接字被内核悄悄收走，accept 线程退出
+        //    用户看到的就是「锁屏回来代理失效，重启 App 才好」。
+        ytp_install_wake_observer();
+        YTPLocalProxyWatchStart();
+
+        // ⑥ 外链探针：只记录「App 把哪个链接交给了系统浏览器」。
+        //    那些页面在 SafariViewService / Safari 进程里，注入的 dylib
+        //    执行不到，所以一定不走本代理。记下来是为了下次不用猜。
+        @try {
+            YTPLinkProbeInstall();
+        } @catch (NSException *e) {
+            YTPLogLine("ctor: 外链探针安装异常 %s", e.reason.UTF8String ?: "?");
         }
 #endif
 
