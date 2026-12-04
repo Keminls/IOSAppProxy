@@ -714,10 +714,40 @@ static const uint16_t kYTPTestTargetPort   = 443;
         NSString *handshake = YTPRunProxyTest(host, (uint16_t)port, user, password,
                                               [YTProxyConfig shared].proxyType,
                                               kYTPTestTargetHost, kYTPTestTargetPort, 6.0);
-        // ② 再走真实 HTTPS 取出口信息（复用宿主 App 自己的网络栈）。
+
+        // 代理连不上时握手结果以 ❌ 开头。这时候不能再走第②步：
+        // 那一步用代理字典发真实 HTTPS，代理不通会挂住甚至不回调，
+        // 状态就永远停在「正在测速…」（用户报的 bug）。直接收尾。
+        if ([handshake hasPrefix:@"✅"] == NO) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.testing = NO;
+                strongSelf.testResult = handshake;
+                strongSelf.statusSummary = handshake;
+                [strongSelf.tableView reloadData];
+            });
+            return;
+        }
+
+        // ② 握手成功，再取出口信息。加 15 秒兜底：万一出口请求既不成功
+        //    也不回调（某些代理会这样），也要强制收尾，不能卡在测速中。
+        __block BOOL finished = NO;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || finished) return;
+            finished = YES;
+            strongSelf.testing = NO;
+            strongSelf.testResult = [NSString stringWithFormat:@"%@\n出口信息超时（代理可能不稳定）", handshake];
+            strongSelf.statusSummary = strongSelf.testResult;
+            [strongSelf.tableView reloadData];
+        });
+
         YTPProbeFetchExitInfo(^(NSString *info) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
+            if (!strongSelf || finished) return;
+            finished = YES;
             strongSelf.testing = NO;
             strongSelf.testResult = [NSString stringWithFormat:@"%@\n%@", handshake, info];
             // 卡片保留原始换行：第一行握手结果、第二行出口信息，完整可见不再被切半截。
