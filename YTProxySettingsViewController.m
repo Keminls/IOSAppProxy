@@ -720,10 +720,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
             if (!strongSelf) return;
             strongSelf.testing = NO;
             strongSelf.testResult = [NSString stringWithFormat:@"%@\n%@", handshake, info];
-            // 卡片只显示一行：把测速结果里的换行压成空格，长则截断（label 已设截断）
-            NSString *one = [strongSelf.testResult stringByReplacingOccurrencesOfString:@"\n"
-                                                                            withString:@" · "];
-            strongSelf.statusSummary = one.length > 0 ? one : @"测速完成";
+            // 卡片保留原始换行：第一行握手结果、第二行出口信息，完整可见不再被切半截。
+            strongSelf.statusSummary = strongSelf.testResult.length > 0 ? strongSelf.testResult : @"测速完成";
             [strongSelf.tableView reloadData];
         });
     });
@@ -763,12 +761,11 @@ static const uint16_t kYTPTestTargetPort   = 443;
         NSString *cred = [rest substringToIndex:at.location];
         rest = [rest substringFromIndex:at.location + 1];
         NSRange colon = [cred rangeOfString:@":"];
-        if (colon.location != NSNotFound) {
-            self.userCell.field.text = [cred substringToIndex:colon.location];
-            self.passCell.field.text = [cred substringFromIndex:colon.location + 1];
-        } else {
-            self.userCell.field.text = cred;
-        }
+        NSString *u = (colon.location != NSNotFound) ? [cred substringToIndex:colon.location] : cred;
+        NSString *p = (colon.location != NSNotFound) ? [cred substringFromIndex:colon.location + 1] : @"";
+        // 复制端对凭证做了百分号编码，这里解回来（普通凭证无 % 时是原样）
+        self.userCell.field.text = [u stringByRemovingPercentEncoding] ?: u;
+        self.passCell.field.text = [p stringByRemovingPercentEncoding] ?: p;
     }
 
     // 拆 host:port
@@ -800,6 +797,40 @@ static const uint16_t kYTPTestTargetPort   = 443;
     }
     [self.tableView reloadData];
     YTPShowToast([NSString stringWithFormat:@"已粘贴 %@:%@", host, port]);
+}
+
+/// 把当前填好的配置拼成一条可粘贴的代理链接，写进系统剪贴板。
+/// 格式：socks5://user:pass@host:port（无凭证时省略 user:pass@）。
+/// 用户在 A App 复制、到 B App 的「粘贴」按钮导入，配置即可跨 App 搬运。
+- (void)copyEndpointTapped {
+    [self.view endEditing:YES];
+    NSString *host = [self trimmedText:self.hostCell.field.text];
+    NSInteger port = [self.portCell.field.text integerValue];
+    if (host.length == 0 || port < 1 || port > 65535) {
+        [self showAlertWithTitle:@"地址不完整" message:@"先把服务器和端口填好，再复制。"];
+        return;
+    }
+
+    // 以输入框里当前填的值为准（用户可能改了还没点保存）
+    NSString *scheme = ([YTProxyConfig shared].proxyType == YTPProxyTypeHTTP) ? @"http" : @"socks5";
+    NSString *user = [self trimmedText:self.userCell.field.text];
+    NSString *pass = self.passCell.field.text ?: @"";
+    NSString *authority = host;
+    if (user.length > 0) {
+        // 凭证里的 : @ / 做百分号转义，避免粘贴端把 @ 当成 host 分隔符
+        NSString *encUser = [user stringByAddingPercentEncodingWithAllowedCharacters:
+                             [NSCharacterSet alphanumericCharacterSet]];
+        NSString *encPass = [pass stringByAddingPercentEncodingWithAllowedCharacters:
+                             [NSCharacterSet alphanumericCharacterSet]];
+        authority = (pass.length > 0)
+            ? [NSString stringWithFormat:@"%@:%@@%@", encUser, encPass, host]
+            : [NSString stringWithFormat:@"%@@%@", encUser, host];
+    }
+
+    NSString *link = [NSString stringWithFormat:@"%@://%@:%ld",
+                      scheme, authority, (long)port];
+    [UIPasteboard generalPasteboard].string = link;
+    YTPShowToast(@"已复制代理链接，可在其他 App 里粘贴");
 }
 
 - (void)clearLogTapped {
@@ -877,7 +908,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case YTPSectionSwitch:   return 2;
-        case YTPSectionServer:   return 6;
+        case YTPSectionServer:   return 7;
         case YTPSectionAdvanced: return 5;
         case YTPSectionDiagnose: return 6;
         default:                 return 0;
@@ -907,8 +938,10 @@ static const uint16_t kYTPTestTargetPort   = 443;
             cell.detailTextLabel.text = self.statusSummary ?: @"点按测速，查看延迟与出口";
             cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
             cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-            cell.detailTextLabel.numberOfLines = 1;
-            cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+            // 之前 numberOfLines=1 + TruncatingTail：测速结果一长就被切掉半截，
+            // 用户以为只测出「代理可用 94ms」。改成完整换行显示，行高按内容算。
+            cell.detailTextLabel.numberOfLines = 0;
+            cell.detailTextLabel.lineBreakMode = NSLineBreakByWordWrapping;
             if (self.testing) {
                 UIActivityIndicatorView *spinner =
                     [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
@@ -956,6 +989,18 @@ static const uint16_t kYTPTestTargetPort   = 443;
             cell.detailTextLabel.text = (cfg.proxyType == YTPProxyTypeHTTP) ? @"HTTP" : @"SOCKS5";
             cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+
+        if (indexPath.row == 6) {
+            // 复制代理链接：把当前配置拼成 socks5://user:pass@host:port，
+            // 在另一个 App 里点「粘贴」即可原样导入（协议/地址/端口/凭证全带过去）。
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                           reuseIdentifier:nil];
+            cell.textLabel.font = [UIFont systemFontOfSize:16];
+            cell.textLabel.text = @"复制代理链接（给其他 App 用）";
+            cell.textLabel.textColor = UIColor.systemBlueColor;
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
             return cell;
         }
 
@@ -1070,7 +1115,17 @@ static const uint16_t kYTPTestTargetPort   = 443;
 #pragma mark - UITableViewDelegate
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == YTPSectionSwitch) return 64.0;
+    if (indexPath.section == YTPSectionSwitch) {
+        if (indexPath.row != 0) return 64.0;
+        // 状态卡片：标题一行 + 摘要（可能两行），按实际内容撑高，不再固定 64 截断。
+        NSString *summary = self.statusSummary ?: @"点按测速，查看延迟与出口";
+        CGFloat width = MAX(160.0, tableView.bounds.size.width - 92.0);  // 减去左右边距与箭头
+        CGRect rect = [summary boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX)
+                                            options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                                         attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:12] }
+                                            context:nil];
+        return MAX(64.0, ceil(rect.size.height) + 44.0);   // 标题 22 + 上下留白
+    }
     if (indexPath.section == YTPSectionAdvanced) return indexPath.row == 4 ? 52.0 : 64.0;
     if (indexPath.section == YTPSectionDiagnose) return 52.0;
     return 52.0;
@@ -1091,6 +1146,10 @@ static const uint16_t kYTPTestTargetPort   = 443;
         }
         if (indexPath.row == 1) {
             [self protocolTapped];
+            return;
+        }
+        if (indexPath.row == 6) {
+            [self copyEndpointTapped];
             return;
         }
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
@@ -1167,7 +1226,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
                     dead ? @"\n⚠️ 隧道层没挂上：自己建 TCP 的连接拦不到；会话层与视频转发不受影响" : @""];
         }
         case YTPSectionServer:
-            return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。\n⚠️ 保存后会自动关闭 App：NSURLSession 的代理字典在 session 建立时就固定下来了，已存在的长连接不会切换，重开才生效。",
+            return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。\n「复制代理链接」把当前配置拼成 socks5://… 放进剪贴板，在另一个 App 点「粘贴」即可导入（含账号密码）。\n⚠️ 保存后会自动关闭 App：NSURLSession 的代理字典在 session 建立时就固定下来了，已存在的长连接不会切换，重开才生效。",
                     [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP（CONNECT 隧道）" : @"SOCKS5"];
         case YTPSectionAdvanced: {
             NSString *video;
