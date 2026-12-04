@@ -64,7 +64,49 @@
 
 #pragma mark - 日志查看
 
-@interface YTPLogViewController : UIViewController
+@interface YTPLogViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) NSArray<NSString *> *lines;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *heights;  // 每行高度，懒算一次后缓存
+@end
+
+// 一行日志一个 cell，可换行但行数有上限。
+// 原来用 UITextView 塞整份 64KB 文本：TextKit 默认按「单词换行」断行是惰性的，
+// 滚到 base64 那种几千字符无空格的长行时才算 line fragment，算法极慢 → 掉帧。
+// 改成 cell 复用 + CharWrapping（逐字符断，无词汇搜索）+ 高度缓存，
+// 滚动只布局看得见的那十几行，跟日志多长无关。
+@interface YTPLogLineCell : UITableViewCell
+@property (nonatomic, strong) UILabel *lineLabel;
+@end
+
+@implementation YTPLogLineCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+        label.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont systemFontOfSize:11];
+        label.numberOfLines = 0;
+        // 关键：CharWrapping 逐字符断行。WordWrapping 遇到几千字符无空格的
+        // base64 / URL 会做极慢的分词搜索，就是「拉几下就掉帧」的元凶。
+        label.lineBreakMode = NSLineBreakByCharWrapping;
+        [self.contentView addSubview:label];
+        self.lineLabel = label;
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.lineLabel.frame = CGRectMake(12, 4,
+                                      self.contentView.bounds.size.width - 24,
+                                      self.contentView.bounds.size.height - 8);
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.lineLabel.text = nil;
+}
+
 @end
 
 typedef NS_ENUM(NSInteger, YTPSection) {
@@ -922,26 +964,79 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
 @implementation YTPLogViewController
 
+static const CGFloat kYTPLogRowMin   = 20.0;
+static const CGFloat kYTPLogRowMax   = 88.0;   // 单行最多约 5 行，超长行点一下复制看全文
+
 - (void)viewDidLoad {
     [super viewDidLoad];
 
     self.title = @"运行日志";
     self.view.backgroundColor = UIColor.systemBackgroundColor;
 
-    UITextView *textView = [[UITextView alloc] initWithFrame:self.view.bounds];
-    textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    textView.editable = NO;
-    textView.alwaysBounceVertical = YES;
-    textView.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont systemFontOfSize:11];
-    textView.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
-    textView.text = [self logText];
-    [self.view addSubview:textView];
+    self.lines = [[self logText] componentsSeparatedByString:@"\n"];
+    // 0 = 还没算过。不能用「填满默认值」的做法，否则先滚到后面的行时
+    // 前面的行会被填成默认值，之后再也不会算真实高度。
+    NSMutableArray *h = [NSMutableArray arrayWithCapacity:self.lines.count];
+    for (NSUInteger i = 0; i < self.lines.count; i++) [h addObject:@(0)];
+    self.heights = h;
+
+    UITableView *tv = [[UITableView alloc] initWithFrame:self.view.bounds
+                                                   style:UITableViewStylePlain];
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.dataSource = self;
+    tv.delegate = self;
+    tv.separatorStyle = UITableViewCellSeparatorStyleNone;
+    tv.rowHeight = kYTPLogRowMin;
+    tv.estimatedRowHeight = kYTPLogRowMin;
+    [tv registerClass:[YTPLogLineCell class] forCellReuseIdentifier:@"YTPLogLine"];
+    [self.view addSubview:tv];
 
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"复制"
                                          style:UIBarButtonItemStylePlain
                                         target:self
                                         action:@selector(copyTapped)];
+}
+
+#pragma mark - 日志表格
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return self.lines.count;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSUInteger i = (NSUInteger)indexPath.row;
+    if (i >= self.heights.count) return kYTPLogRowMin;
+    CGFloat cached = self.heights[i].doubleValue;
+    if (cached > 0) return cached;              // O(1) 查表
+
+    // 懒算一次：只有滚到可见区域的行才算，算完缓存，之后再滚不再重复。
+    // 段落样式必须与 cell 的 CharWrapping 一致，否则算出来的高度和实际渲染对不上。
+    CGFloat width = MAX(1.0, CGRectGetWidth(tableView.bounds) - 24.0);
+    NSString *line = self.lines[i];
+    NSMutableParagraphStyle *p = [[NSMutableParagraphStyle alloc] init];
+    p.lineBreakMode = NSLineBreakByCharWrapping;
+    CGRect r = [line boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX)
+                                  options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                               attributes:@{ NSFontAttributeName: ([UIFont fontWithName:@"Menlo" size:11]
+                                                                    ?: [UIFont systemFontOfSize:11]),
+                                              NSParagraphStyleAttributeName: p }
+                                  context:nil];
+    CGFloat h = MIN(kYTPLogRowMax, MAX(kYTPLogRowMin, ceil(r.size.height) + 8.0));
+    self.heights[i] = @(h);
+    return h;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    YTPLogLineCell *cell = [tableView dequeueReusableCellWithIdentifier:@"YTPLogLine"
+                                                           forIndexPath:indexPath];
+    cell.lineLabel.text = self.lines[(NSUInteger)indexPath.row];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [UIPasteboard generalPasteboard].string = self.lines[(NSUInteger)indexPath.row];
+    YTPShowToast(@"已复制这一行");
 }
 
 - (NSString *)logText {

@@ -340,6 +340,14 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 
 ## 更新记录
 
+### v2.2.2
+
+- **日志页滚动不再掉帧**。原来把整份 64KB 文本塞进一个 `UITextView`，TextKit
+  默认「单词换行」是惰性的：滚到 base64 地址那种几千字符无空格的长行时才做
+  分词断行，算法极慢，拉几下就卡。改成 `UITableView` 一行日志一个可复用 cell，
+  换行方式改 `CharWrapping`（逐字符断，无分词搜索），行高懒算一次后缓存
+  （滚动时 O(1) 查表）。超长行最多显示约 5 行，**点那一行可复制全文**。
+
 ### v2.2.1
 
 - **每次回前台无条件重建本机监听**。v2.2.0 只在 `SO_ACCEPTCONN` 判定失效时才重建，
