@@ -535,8 +535,12 @@ static void ytp_netwatch_reach_callback(SCNetworkReachabilityRef target,
 
 /// 代理地址变了才重建可达性引用；数字 IP 用 sockaddr，域名用 name。
 static void ytp_netwatch_sync_reachability(const ytp_hook_config *cfg) {
-    char host[128];
-    snprintf(host, sizeof(host), "%s", cfg->host ? cfg->host : "");
+    char hostBuf[128];
+    snprintf(hostBuf, sizeof(hostBuf), "%s", cfg->host[0] ? cfg->host : "");
+
+    // block 不能直接捕获 C 数组，捕获标量指针即可
+    // （dispatch_sync 在返回前执行，栈上的 hostBuf 始终有效）。
+    const char *host = hostBuf;
 
     dispatch_sync(dispatch_get_main_queue(), ^{
         if (gNetReach && strcmp(gNetReachHost, host) == 0) return;
