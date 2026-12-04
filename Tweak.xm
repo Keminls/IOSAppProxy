@@ -28,6 +28,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
@@ -78,7 +79,7 @@
 #define YTP_NOTICE_PROBE_HOST "cp.cloudflare.com"
 #define YTP_NOTICE_PROBE_PORT 443
 
-#define YTP_VERSION "2.3.4"
+#define YTP_VERSION "2.3.5"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -353,6 +354,9 @@ static void ytp_addr_text(const struct sockaddr *addr, char *out, size_t cap) {
 // （下面两个函数定义在「代理地址解析」一节，这里先声明给熔断看护线程用）
 static BOOL ytp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in *out);
 static void ytp_dns_cache_clear(void);
+static dispatch_queue_t ytp_work_queue(void);   // 定义在文件后面
+static void ytp_netwatch_kick(BOOL force, const char *why);
+static void ytp_netwatch_check(uint64_t gen);
 
 static pthread_mutex_t gBreakerLock   = PTHREAD_MUTEX_INITIALIZER;
 static int             gFailStreak    = 0;
@@ -433,6 +437,7 @@ static void ytp_breaker_note(BOOL success) {
     if (opened) {
         YTPLogLine("connect: 连续失败，熔断 120 秒（这期间全部直连，代理恢复后自动解除）");
         YTPNotifyProxyDown();
+        ytp_netwatch_kick(NO, "熔断");   // 和退避探测合并，恢复时只提示一次
         if (!gBreakerProbing) {
             gBreakerProbing = 1;
             pthread_attr_t attr;
@@ -496,6 +501,189 @@ static BOOL ytp_resolve_proxy(const ytp_hook_config *cfg, struct sockaddr_in *ou
     gProxyDnsAt   = time(NULL);
     pthread_mutex_unlock(&gProxyDnsLock);
     return YES;
+}
+
+#pragma mark - 网络波动自动重连
+
+// 以前代理「启动连不上」以后只有两条恢复路：杀进程重开，或者熔断看护线程
+// 每 8 秒探一次（前提是已经熔断）。启动探测失败但还没熔断的那段时间，
+// 代理其实通了也不会再试 —— 用户切出去开一下代理，回来还是不通。
+//
+// 这里补一条常驻监控：
+//   · 用 SCNetworkReachability 盯代理地址，网络变化（Wi-Fi ↔ 蜂窝、代理进程起来）
+//     立刻检查；
+//   · 检查失败按 10/20/30…/60 秒退避重试，不把后台线程和网络耗在长期不通上；
+//   · 一旦探测成功：清代理 DNS 缓存、清熔断、重建本机监听、弹一次「代理已恢复」。
+// 提示仍走原来的状态翻转 + 60 秒冷却，网络抖动不会刷屏。
+
+static pthread_mutex_t gNetLock       = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t        gNetGeneration = 0;      // 每次 kick +1，旧回调自动作废
+static int             gNetHealthy    = 1;      // 没探测过之前不猜「断开」
+static int             gNetFailStreak = 0;
+static time_t          gNetNextAt     = 0;
+
+// 下面两个只在主队列上碰：SCNetworkReachability 必须和 run loop 在同一线程。
+static char                     gNetReachHost[128] = {0};
+static SCNetworkReachabilityRef gNetReach = NULL;
+
+static void ytp_netwatch_reach_callback(SCNetworkReachabilityRef target,
+                                        SCNetworkReachabilityFlags flags,
+                                        void *info) {
+    (void)target; (void)flags; (void)info;
+    ytp_netwatch_kick(YES, "网络变化");
+}
+
+/// 代理地址变了才重建可达性引用；数字 IP 用 sockaddr，域名用 name。
+static void ytp_netwatch_sync_reachability(const ytp_hook_config *cfg) {
+    char host[128];
+    snprintf(host, sizeof(host), "%s", cfg->host ? cfg->host : "");
+
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (gNetReach && strcmp(gNetReachHost, host) == 0) return;
+
+        if (gNetReach) {
+            SCNetworkReachabilitySetCallback(gNetReach, NULL, NULL);
+            SCNetworkReachabilityUnscheduleFromRunLoop(gNetReach,
+                                                       CFRunLoopGetMain(),
+                                                       kCFRunLoopCommonModes);
+            CFRelease(gNetReach);
+            gNetReach = NULL;
+        }
+        gNetReachHost[0] = '\0';
+        if (host[0] == '\0') return;
+
+        SCNetworkReachabilityRef r = NULL;
+        struct in_addr addr;
+        if (inet_pton(AF_INET, host, &addr) == 1) {
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_len    = (uint8_t)sizeof(sa);
+            sa.sin_family = AF_INET;
+            sa.sin_addr   = addr;
+            r = SCNetworkReachabilityCreateWithAddress(kCFAllocatorDefault,
+                                                       (const struct sockaddr *)&sa);
+        } else {
+            r = SCNetworkReachabilityCreateWithName(kCFAllocatorDefault, host);
+        }
+        if (!r) return;
+
+        SCNetworkReachabilityContext ctx = {0, NULL, NULL, NULL, NULL};
+        if (SCNetworkReachabilitySetCallback(r, ytp_netwatch_reach_callback, &ctx) &&
+            SCNetworkReachabilityScheduleWithRunLoop(r, CFRunLoopGetMain(),
+                                                     kCFRunLoopCommonModes)) {
+            gNetReach = r;
+            snprintf(gNetReachHost, sizeof(gNetReachHost), "%s", host);
+        } else {
+            SCNetworkReachabilitySetCallback(r, NULL, NULL);
+            CFRelease(r);
+        }
+    });
+}
+
+/// 触发一次检查。force=YES 用于「回到前台 / 网络变化 / 熔断」——
+/// 不管退避计时到没到，都立刻安排（0.15 秒后）一次探测。
+static void ytp_netwatch_kick(BOOL force, const char *why) {
+    uint64_t gen;
+    time_t next;
+    pthread_mutex_lock(&gNetLock);
+    gen  = ++gNetGeneration;
+    next = gNetNextAt;
+    pthread_mutex_unlock(&gNetLock);
+
+    double delay = force ? 0.15 : 0.0;
+    if (!force && next > time(NULL)) delay = (double)(next - time(NULL));
+    if (delay > 60) delay = 60;
+
+    YTPLogDebug("net: 安排检查（%s，%.1f 秒后）", why ?: "?", delay);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   ytp_work_queue(), ^{
+        ytp_netwatch_check(gen);
+    });
+}
+
+static void ytp_netwatch_check(uint64_t gen) {
+    pthread_mutex_lock(&gNetLock);
+    BOOL stale = (gen != gNetGeneration);
+    pthread_mutex_unlock(&gNetLock);
+    if (stale) return;
+
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+
+    if (!cfg.ready || !cfg.enabled || cfg.scope <= YTP_SCOPE_OFF || !cfg.host[0]) {
+        pthread_mutex_lock(&gNetLock);
+        gNetHealthy = 1;                  // 代理没开，不该说「断开」
+        gNetFailStreak = 0;
+        gNetNextAt = 0;
+        pthread_mutex_unlock(&gNetLock);
+        YTPNotifyProxyStateSilent(YES);
+        ytp_netwatch_sync_reachability(&cfg);
+        return;
+    }
+
+    ytp_netwatch_sync_reachability(&cfg);
+
+    char err[96] = {0};
+    double ms = YTPProbeOnce(cfg.host, cfg.port, cfg.type,
+                             YTP_NOTICE_PROBE_HOST, YTP_NOTICE_PROBE_PORT,
+                             2.0, err, sizeof(err));
+
+    if (ms >= 0) {
+        BOOL wasDown;
+        pthread_mutex_lock(&gNetLock);
+        wasDown = !gNetHealthy;
+        gNetHealthy = 1;
+        gNetFailStreak = 0;
+        gNetNextAt = 0;
+        pthread_mutex_unlock(&gNetLock);
+
+        if (wasDown) {
+            ytp_dns_cache_clear();        // 换网后代理域名可能指向新 IP
+            ytp_breaker_reset();          // 立刻恢复代理，不再等熔断冷却
+            int port = YTPLocalProxyRebuild();
+            YTPLogLine("net: 代理已恢复，自动重连（%.0f ms，监听=%d）", ms, port);
+            YTPNotifyProxyRestored();
+        } else {
+            YTPLogDebug("net: 代理正常（%.0f ms）", ms);
+        }
+        return;
+    }
+
+    BOOL wasUp;
+    int backoff;
+    pthread_mutex_lock(&gNetLock);
+    wasUp = gNetHealthy;
+    gNetHealthy = 0;
+    gNetFailStreak++;
+    backoff = MIN(60, 10 * MAX(1, gNetFailStreak));
+    gNetNextAt = time(NULL) + backoff;
+    pthread_mutex_unlock(&gNetLock);
+
+    YTPLogDebug("net: 代理探测失败（%s），%d 秒后重试", err, backoff);
+    if (wasUp) YTPNotifyProxyDown();
+
+    // 沿用同一代排下一次退避重试；任何新的 kick 都会让这次回调作废。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)backoff * NSEC_PER_SEC),
+                   ytp_work_queue(), ^{
+        ytp_netwatch_check(gen);
+    });
+}
+
+/// 启动探测的结论直接作为监控初始态：不重复弹提示，
+/// 但把状态定成 down，后面恢复时才弹得出「代理已恢复」。
+static void ytp_netwatch_seed(BOOL healthy) {
+    YTPNotifyProxyStateSilent(healthy);
+
+    pthread_mutex_lock(&gNetLock);
+    gNetHealthy = healthy ? 1 : 0;
+    gNetFailStreak = healthy ? 0 : 1;
+    gNetNextAt = healthy ? 0 : (time(NULL) + 15);
+    pthread_mutex_unlock(&gNetLock);
+
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    ytp_netwatch_sync_reachability(&cfg);
+    if (!healthy) ytp_netwatch_kick(NO, "启动失败");
 }
 
 static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) {
@@ -1499,14 +1687,17 @@ static void ytp_install_body(void) {
         YTPLogLine("bg: 引擎=%s", YTPHookSummary().UTF8String ?: "?");
 
         // 装完就给一次明确反馈：生效了还是没生效，不用再翻日志猜。
+        // 同时把启动探测的结论交给网络监控当初始态 —— 提示可以关，自动重连不能关。
         // 延后 1.5 秒再提示，等首屏视图树建好，toast 才挂得上去。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             ytp_hook_config c;
             YTPHookConfigSnapshot(&c);
-            if (!c.launchNotice) return;      // 用户关掉了启动提示，连失败提示也不发
-            // 代理没开是用户自己的选择，不提示（用户明确要求：没开就别弹）。
-            if (!(c.enabled && c.scope > YTP_SCOPE_OFF)) return;
+            BOOL proxyOn = (c.enabled && c.scope > YTP_SCOPE_OFF && c.host[0] != '\0');
+            BOOL showNotice = c.launchNotice;
+
+            // 代理没开是用户自己的选择，不提示、也不跑监控（用户明确要求）。
+            if (!proxyOn) { ytp_netwatch_seed(YES); return; }
 
             // 提示只说一件事：**连到哪儿、多快**。
             // 以前这里堆「会话层已启用 · 隧道层 N 处」，那是给自己看的；
@@ -1523,6 +1714,11 @@ static void ytp_install_body(void) {
                                          3.0, err, sizeof(err));
                 YTPLogDebug("notice: 启动探测 %s %.0f ms %s",
                             endpoint.UTF8String, ms, ms >= 0 ? "" : err);
+
+                // 无论提不提示，都把探测结论交给监控：连不上就进入退避重试，
+                // 用户切出去把代理开起来，回来（甚至不用回来）就能自动恢复。
+                ytp_netwatch_seed(ms >= 0);
+                if (!showNotice) return;
 
                 // 两行：第一行说状态与延迟，第二行给具体地址。
                 // 地址单独一行，窄屏也不会把「ms」挤成孤零零的第三行。
@@ -1609,25 +1805,19 @@ static void ytp_install_wake_observer(void) {
             // 内核有时会保留 LISTEN 态、accept 却已经永久阻塞，Heal 会看漏。
             int port = YTPLocalProxyRebuild();
 
-            // 唤醒后立刻量一次代理：这一行能直接把责任分清 ——
-            // 代理可用而 App 还是打不开，问题在 App 自己的连接池；
-            // 代理连不上，问题在网络/代理那头，跟我们这层无关。
             ytp_hook_config c;
             YTPHookConfigSnapshot(&c);
             if (c.ready && c.enabled && c.host[0]) {
-                char err[96] = {0};
-                double ms = YTPProbeOnce(c.host, c.port, c.type,
-                                         YTP_NOTICE_PROBE_HOST, YTP_NOTICE_PROBE_PORT,
-                                         2.0, err, sizeof(err));
-                if (ms >= 0) {
-                    YTPLogLine("wake: 回到前台，监听=%d，代理可用（%.0f ms）", port, ms);
-                } else {
-                    YTPLogLine("wake: 回到前台，监听=%d，代理连不上（%s:%u %s）",
-                               port, c.host, (unsigned int)c.port, err);
-                }
+                YTPLogLine("wake: 回到前台，监听=%d，代理=%s:%u，立即复查连接",
+                           port, c.host, (unsigned int)c.port);
             } else {
                 YTPLogDebug("wake: 回到前台，监听=%d（代理未启用）", port);
             }
+
+            // 用户典型场景：原来连不上 → 切出去开代理 → 回来。
+            // 复查交给网络监控：通了自动清熔断/重建监听/弹「代理已恢复」，
+            // 不通则继续退避重试，不再只是在日志里写一行。
+            ytp_netwatch_kick(YES, "回到前台");
         });
     }];
 }

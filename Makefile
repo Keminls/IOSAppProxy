@@ -38,7 +38,8 @@ IOSAppProxy_CFLAGS = -fobjc-arc \
                      -Wno-deprecated-declarations \
                      -Wno-error
 
-IOSAppProxy_FRAMEWORKS = UIKit Foundation QuartzCore UserNotifications AVFoundation
+# SystemConfiguration：网络波动监控（SCNetworkReachability），代理地址通了立刻复查
+IOSAppProxy_FRAMEWORKS = UIKit Foundation QuartzCore UserNotifications AVFoundation SystemConfiguration
 
 # 安全模式：完全不 hook，只加载设置界面。
 # 用来二分定位闪退——安全模式也闪退，就说明问题在注入 / 签名，不在代码。

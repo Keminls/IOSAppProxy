@@ -162,3 +162,9 @@ void YTPNotifyProxyDown(void) {
 void YTPNotifyProxyRestored(void) {
     ytp_notify_proxy_state(@"up", @"代理已恢复");
 }
+
+void YTPNotifyProxyStateSilent(BOOL up) {
+    NSUserDefaults *ud = ytp_notify_defaults();
+    if (!ud) return;
+    [ud setObject:(up ? @"up" : @"down") forKey:kProxyStateKey];
+}

@@ -34,4 +34,8 @@ FOUNDATION_EXPORT void YTPNotifyProxyRestored(void);
 /// 不做冷却 —— 每次打开 App 都照实报一次。
 FOUNDATION_EXPORT void YTPNotifyProxyUnreachable(NSString *detail);
 
+/// 静默标记代理状态（不弹提示、不写冷却），给启动探测和网络监控定初始态用。
+/// 这样「启动连不上 → 后来恢复」才能正确弹出一次「代理已恢复」。
+FOUNDATION_EXPORT void YTPNotifyProxyStateSilent(BOOL up);
+
 NS_ASSUME_NONNULL_END
