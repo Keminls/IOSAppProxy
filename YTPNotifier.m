@@ -100,7 +100,7 @@ void YTPNotifyTweakReady(NSString *serverText) {
 
         if (state == UIApplicationStateActive) {
             // 前台：每次打开 App 都提示，不设冷却。代理开着连得上报「已连接」，
-            // 连不上报「代理连不上」，用户一眼就知道这次打开代理到底通不通。
+            // 连不上报「代理连接失败」，用户一眼就能确认代理当前是否可用。
             YTPLogLine("notify: %s", ytp_notify_one_line(serverText).UTF8String);
             YTPShowNotice(serverText);      // 屏幕提示，4 秒，看得清
         } else {
@@ -150,7 +150,7 @@ static void ytp_notify_proxy_state(NSString *state, NSString *text) {
 /// 启动探测失败：代理明明开着却连不上，必须让用户看见（这正是最该提醒的情况）。
 /// 走 4 秒 notice，不做冷却 —— 每次打开 App 都照实报一次。
 void YTPNotifyProxyUnreachable(NSString *detail) {
-    NSString *text = detail.length ? detail : @"代理连不上";
+    NSString *text = detail.length ? detail : @"代理连接失败";
     YTPLogLine("notify: %s", ytp_notify_one_line(text).UTF8String);
     YTPShowNotice(text);
 }
@@ -167,4 +167,8 @@ void YTPNotifyProxyStateSilent(BOOL up) {
     NSUserDefaults *ud = ytp_notify_defaults();
     if (!ud) return;
     [ud setObject:(up ? @"up" : @"down") forKey:kProxyStateKey];
+    if (up) {
+        // 确认连接正常后清掉断开提示的冷却，保证下一次真的断开时一定提示。
+        [ud removeObjectForKey:kLastProxyStateKey];
+    }
 }

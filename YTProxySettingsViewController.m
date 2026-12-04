@@ -121,7 +121,7 @@ typedef NS_ENUM(NSInteger, YTPSection) {
 
 static NSString *YTPHookScopeName(NSInteger scope) {
     switch (scope) {
-        case YTP_SCOPE_OFF:  return @"关闭（不 hook）";
+        case YTP_SCOPE_OFF:  return @"关闭（不启用 Hook）";
         case YTP_SCOPE_MAIN: return @"仅主程序";
         default:             return @"全部镜像";
     }
@@ -250,7 +250,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
                           action:@selector(noticeSwitchChanged:)
                 forControlEvents:UIControlEventValueChanged];
 
-    self.hostCell = [[YTPFieldCell alloc] initWithName:@"服务器" placeholder:@"IP 或域名，如 192.168.3.9"];
+    self.hostCell = [[YTPFieldCell alloc] initWithName:@"服务器" placeholder:@"IP 地址或域名，例如 192.168.3.9"];
     self.hostCell.field.keyboardType = UIKeyboardTypeURL;
     self.hostCell.field.delegate = self;
 
@@ -324,9 +324,9 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [cfg save];
     YTPHookConfigPublish();
     if (sender.isOn) {
-        YTPShowToast([NSString stringWithFormat:@"代理已开启 → %@", cfg.endpointDescription]);
+        YTPShowToast([NSString stringWithFormat:@"代理已启用 → %@", cfg.endpointDescription]);
     } else {
-        YTPShowToast(@"代理已关闭，新连接直连");
+        YTPShowToast(@"代理已停用，新连接将直连");
     }
     [self.tableView reloadData];
 }
@@ -336,7 +336,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     cfg.blockQUIC = sender.isOn;
     [cfg save];
     YTPHookConfigPublish();
-    YTPShowToast(sender.isOn ? @"已开启 QUIC 阻断" : @"已放行 QUIC（UDP 会直连）");
+    YTPShowToast(sender.isOn ? @"QUIC 阻断已启用" : @"QUIC 阻断已停用（UDP 流量将直连）");
 }
 
 - (void)videoSwitchChanged:(UISwitch *)sender {
@@ -345,7 +345,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [cfg save];
     YTPHookConfigPublish();
     // 改写发生在 asset 创建时、每次都重读配置，所以这一项不需要重启。
-    YTPShowToast(sender.isOn ? @"视频转发已开（下一条视频即时生效）" : @"视频转发已关（视频会直连）");
+    YTPShowToast(sender.isOn ? @"视频转发已启用（下一个视频生效）" : @"视频转发已停用（视频将直连）");
     [self.tableView reloadData];
 }
 
@@ -355,8 +355,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [cfg save];
     YTPHookConfigPublish();
     YTPShowToast(sender.isOn
-                 ? @"已开全量改写（地址看不出是媒体的 App 才需要）"
-                 : @"已回到按后缀/CDN 判定（更稳）");
+                 ? @"全量改写已启用（仅当媒体地址无法识别时需要）"
+                 : @"已恢复按后缀/CDN 判定（推荐）");
 }
 
 - (void)noticeSwitchChanged:(UISwitch *)sender {
@@ -364,7 +364,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     cfg.launchNotice = sender.isOn;
     [cfg save];
     YTPHookConfigPublish();
-    YTPShowToast(sender.isOn ? @"启动时会提示一次" : @"启动时不再提示");
+    YTPShowToast(sender.isOn ? @"启动时显示代理状态" : @"启动时不再显示代理状态");
 }
 
 - (void)logLevelTapped {
@@ -373,14 +373,14 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"日志等级"
-                                            message:@"每写一行都会立刻落盘，量大了会拖慢 App。\n"
-                                                    @"「无」：一行不写；「基本」：只记启动骨架和失败；"
-                                                    @"「完整」：连每条转发、镜像扫描、自检都记。"
+                                            message:@"日志写入后立即落盘，日志量过大可能影响性能。\n"
+                                                    @"「无」：不记录；「基本」：仅记录启动状态与异常；"
+                                                    @"「完整」：记录转发、镜像扫描与自检详情。"
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
-    NSArray<NSString *> *names  = @[ @"无（完全静默）",
-                                     @"基本（推荐：只记骨架与异常）",
-                                     @"完整（排查用，较慢）" ];
+    NSArray<NSString *> *names  = @[ @"无（不记录）",
+                                     @"基本（推荐：仅记录状态与异常）",
+                                     @"完整（排查用，可能影响性能）" ];
     NSArray<NSNumber *> *values = @[ @(YTPLogLevelNone), @(YTPLogLevelBasic), @(YTPLogLevelFull) ];
 
     __weak typeof(self) weakSelf = self;
@@ -417,11 +417,11 @@ static const uint16_t kYTPTestTargetPort   = 443;
     NSInteger port = [self.portCell.field.text integerValue];
 
     if (host.length == 0) {
-        [self showAlertWithTitle:@"服务器不能为空" message:@"填一个 IP 或域名，例如 192.168.3.9"];
+        [self showAlertWithTitle:@"服务器地址不能为空" message:@"请输入 IP 地址或域名，例如 192.168.3.9"];
         return;
     }
     if (port < 1 || port > 65535) {
-        [self showAlertWithTitle:@"端口无效" message:@"端口需要在 1–65535 之间"];
+        [self showAlertWithTitle:@"端口号无效" message:@"端口号范围为 1–65535"];
         return;
     }
 
@@ -454,7 +454,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     __block BOOL cancelled = NO;
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"已保存"
-                                            message:@"代理配置已更新，正在关闭 App，重新打开即可生效。"
+                                            message:@"配置已更新，应用即将关闭，请重新打开以生效。"
                                      preferredStyle:UIAlertControllerStyleAlert];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel
@@ -484,7 +484,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"节点预设"
-                                            message:@"选一个立即切换；切换后会自动关闭 App，重开生效。"
+                                            message:@"选择预设后立即切换；应用将自动关闭，请重新打开以生效。"
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
     __weak typeof(self) weakSelf = self;
@@ -505,7 +505,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         }]];
     }
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"把当前地址存为预设…"
+    [sheet addAction:[UIAlertAction actionWithTitle:@"将当前配置存为预设…"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
         // 等 action sheet dismiss 完再 present，否则会报 view not in hierarchy
@@ -531,7 +531,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 - (void)promptSavePreset {
     UIAlertController *alert =
         [UIAlertController alertControllerWithTitle:@"保存为预设"
-                                            message:@"给当前服务器地址起个名字，比如「家里」「公司」。"
+                                            message:@"请输入预设名称，例如「家庭」「公司」。"
                                      preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.placeholder = @"预设名称";
@@ -548,7 +548,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         c.username = weakSelf.userCell.field.text ?: @"";
         c.password = weakSelf.passCell.field.text ?: @"";
         if (c.host.length == 0 || c.port == 0) {
-            [weakSelf showAlertWithTitle:@"地址不完整" message:@"先把服务器和端口填好，再存预设。"];
+            [weakSelf showAlertWithTitle:@"地址不完整" message:@"请先填写服务器地址和端口号，再保存预设。"];
             return;
         }
         [c savePresetNamed:name];
@@ -591,7 +591,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"代理协议"
-                                            message:@"SOCKS5 是通用隧道协议；HTTP 代理走 CONNECT 隧道，适合只提供 HTTP 代理的机场 / 内网代理。"
+                                            message:@"SOCKS5 为通用隧道协议；HTTP 代理通过 CONNECT 建立隧道，适用于仅提供 HTTP 代理的服务。"
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
     NSArray<NSString *> *names  = @[ @"SOCKS5", @"HTTP" ];
@@ -630,12 +630,12 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"Hook 范围"
-                                            message:@"代理要通过改写 App 的导入表才能生效。范围越大覆盖越全，但越容易和 App 本身的加固冲突；闪退时可以逐级收窄。"
+                                            message:@"代理通过改写应用导入表生效。范围越大覆盖越完整，但与加固机制的冲突风险也越高；如发生闪退，可逐级缩小范围。"
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
     NSArray<NSString *> *names = @[ @"全部镜像（推荐）",
-                                    @"仅主程序（更稳，可能拦不全）",
-                                    @"关闭 hook（只留设置界面）" ];
+                                    @"仅主程序（兼容性更好，覆盖有限）",
+                                    @"关闭 Hook（仅保留设置界面）" ];
     NSArray<NSNumber *> *values = @[ @(YTP_SCOPE_ALL), @(YTP_SCOPE_MAIN), @(YTP_SCOPE_OFF) ];
 
     __weak typeof(self) weakSelf = self;
@@ -668,11 +668,11 @@ static const uint16_t kYTPTestTargetPort   = 443;
 
 - (void)selfTestTapped {
     if (![YTProxyConfig shared].enabled) {
-        [self showAlertWithTitle:@"代理没开" message:@"先把「启用代理」打开，自检才有意义。"];
+        [self showAlertWithTitle:@"代理未启用" message:@"请先启用代理，再执行自检。"];
         return;
     }
     // 自检不做任何假设，直接用当前已保存的配置，通过 NSURLSession 发真实请求。
-    self.testResult = @"⏳ 正在做端到端自检（真实 HTTPS，最多约 30 秒）…";
+    self.testResult = @"正在进行端到端检测（真实 HTTPS，最长约 30 秒）…";
     [self.tableView reloadData];
 
     __weak typeof(self) weakSelf = self;
@@ -680,8 +680,8 @@ static const uint16_t kYTPTestTargetPort   = 443;
                    dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        strongSelf.testResult = @"自检已发起，完整结论在日志里（self: 开头的行）。\n"
-                                @"如果每秒都刷不出内容，先看这条结论，再决定改协议还是改端口。";
+        strongSelf.testResult = @"自检已启动，完整结果见日志（self: 开头的行）。\n"
+                                @"如长时间无结果，请先查看该结论，再调整协议或端口。";
         [strongSelf.tableView reloadData];
     });
 
@@ -695,13 +695,13 @@ static const uint16_t kYTPTestTargetPort   = 443;
     NSString *host = [self trimmedText:self.hostCell.field.text];
     NSInteger port = [self.portCell.field.text integerValue];
     if (host.length == 0 || port < 1 || port > 65535) {
-        [self showAlertWithTitle:@"先填好服务器" message:@"服务器和端口都填对了再测试"];
+        [self showAlertWithTitle:@"请先配置服务器" message:@"请确认服务器地址和端口号填写正确后再测试。"];
         return;
     }
 
     self.testing = YES;
-    self.testResult = @"⏳ 正在连接代理并测出口…";
-    self.statusSummary = @"正在测速…";
+    self.testResult = @"正在连接代理并检测出口…";
+    self.statusSummary = @"正在检测…";
     [self.tableView reloadData];
 
     NSString *user = self.userCell.field.text ?: @"";
@@ -739,7 +739,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
             if (!strongSelf || finished) return;
             finished = YES;
             strongSelf.testing = NO;
-            strongSelf.testResult = [NSString stringWithFormat:@"%@\n出口信息超时（代理可能不稳定）", handshake];
+            strongSelf.testResult = [NSString stringWithFormat:@"%@\n出口信息获取超时（代理可能不稳定）", handshake];
             strongSelf.statusSummary = strongSelf.testResult;
             [strongSelf.tableView reloadData];
         });
@@ -751,7 +751,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
             strongSelf.testing = NO;
             strongSelf.testResult = [NSString stringWithFormat:@"%@\n%@", handshake, info];
             // 卡片保留原始换行：第一行握手结果、第二行出口信息，完整可见不再被切半截。
-            strongSelf.statusSummary = strongSelf.testResult.length > 0 ? strongSelf.testResult : @"测速完成";
+            strongSelf.statusSummary = strongSelf.testResult.length > 0 ? strongSelf.testResult : @"检测完成";
             [strongSelf.tableView reloadData];
         });
     });
@@ -765,7 +765,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     NSString *text = [UIPasteboard generalPasteboard].string;
     text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0) {
-        [self showAlertWithTitle:@"剪贴板是空的" message:@"先复制一条代理地址再来粘贴。"];
+        [self showAlertWithTitle:@"剪贴板为空" message:@"请先复制代理地址，再进行粘贴。"];
         return;
     }
 
@@ -779,7 +779,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         } else if ([s isEqualToString:@"http"] || [s isEqualToString:@"https"]) {
             type = YTPProxyTypeHTTP;
         } else {
-            [self showAlertWithTitle:@"不认识的地址" message:@"只支持 socks5:// 或 http:// 开头的代理地址。"];
+            [self showAlertWithTitle:@"无法识别的地址" message:@"仅支持以 socks5:// 或 http:// 开头的代理地址。"];
             return;
         }
         rest = [text substringFromIndex:NSMaxRange(scheme)];
@@ -815,7 +815,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         }
     }
     if (host.length == 0 || port.length == 0) {
-        [self showAlertWithTitle:@"地址格式不对" message:@"没识别出 host 和端口，请检查剪贴板内容。"];
+        [self showAlertWithTitle:@"地址格式有误" message:@"未能解析主机地址与端口，请检查剪贴板内容。"];
         return;
     }
 
@@ -826,7 +826,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         [YTProxyConfig shared].proxyType = type;
     }
     [self.tableView reloadData];
-    YTPShowToast([NSString stringWithFormat:@"已粘贴 %@:%@", host, port]);
+    YTPShowToast([NSString stringWithFormat:@"已粘贴代理地址 %@:%@", host, port]);
 }
 
 /// 把当前填好的配置拼成一条可粘贴的代理链接，写进系统剪贴板。
@@ -837,7 +837,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     NSString *host = [self trimmedText:self.hostCell.field.text];
     NSInteger port = [self.portCell.field.text integerValue];
     if (host.length == 0 || port < 1 || port > 65535) {
-        [self showAlertWithTitle:@"地址不完整" message:@"先把服务器和端口填好，再复制。"];
+        [self showAlertWithTitle:@"地址不完整" message:@"请先填写服务器地址和端口号，再复制。"];
         return;
     }
 
@@ -860,13 +860,13 @@ static const uint16_t kYTPTestTargetPort   = 443;
     NSString *link = [NSString stringWithFormat:@"%@://%@:%ld",
                       scheme, authority, (long)port];
     [UIPasteboard generalPasteboard].string = link;
-    YTPShowToast(@"已复制代理链接，可在其他 App 里粘贴");
+    YTPShowToast(@"代理链接已复制，可在其他应用中粘贴");
 }
 
 - (void)clearLogTapped {
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"清空日志"
-                                            message:@"会把当前日志文件截断，之后继续往同一个文件写。"
+                                            message:@"将截断当前日志文件，后续日志继续写入同一文件。"
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
     __weak typeof(self) weakSelf = self;
@@ -889,9 +889,9 @@ static const uint16_t kYTPTestTargetPort   = 443;
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"恢复默认设置"
                                             message:[NSString stringWithFormat:
-                                                     @"会把本 App 的配置还原成 %@:%u，"
-                                                     @"代理 / QUIC / 视频转发全部关闭，"
-                                                     @"Hook 范围回到「全部镜像」",
+                                                     @"将本应用配置恢复为 %@:%u，"
+                                                     @"代理、QUIC 阻断与视频转发均关闭，"
+                                                     @"Hook 范围恢复为「全部镜像」。",
                                                      YTPDefaultHost, (unsigned int)YTPDefaultPort]
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
@@ -925,7 +925,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -962,10 +962,10 @@ static const uint16_t kYTPTestTargetPort   = 443;
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                                            reuseIdentifier:nil];
             BOOL on = self.enabledSwitch.isOn;
-            cell.textLabel.text = on ? @"● 代理已启用" : @"○ 代理已关闭（直连）";
+            cell.textLabel.text = on ? @"● 代理已启用" : @"○ 代理已停用（直连）";
             cell.textLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
             cell.textLabel.textColor = on ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
-            cell.detailTextLabel.text = self.statusSummary ?: @"点按测速，查看延迟与出口";
+            cell.detailTextLabel.text = self.statusSummary ?: @"点击检测延迟与出口信息";
             cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
             cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
             // 之前 numberOfLines=1 + TruncatingTail：测速结果一长就被切掉半截，
@@ -985,7 +985,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         YTProxyConfig *cfg = [YTProxyConfig shared];
         NSString *detail = [NSString stringWithFormat:@"%@ · %@",
                             cfg.endpointDescription,
-                            self.enabledSwitch.isOn ? @"已开启" : @"已关闭（直连）"];
+                            self.enabledSwitch.isOn ? @"已启用" : @"已停用（直连）"];
         return [self switchCellWithTitle:@"启用代理" detail:detail toggle:self.enabledSwitch];
     }
 
@@ -1004,7 +1004,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
                                                            reuseIdentifier:nil];
             cell.textLabel.font = [UIFont systemFontOfSize:16];
             cell.textLabel.text = @"节点预设";
-            cell.detailTextLabel.text = matched ?: [NSString stringWithFormat:@"%lu 个已保存", (unsigned long)presets.count];
+            cell.detailTextLabel.text = matched ?: [NSString stringWithFormat:@"已保存 %lu 个", (unsigned long)presets.count];
             cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
@@ -1028,7 +1028,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                                            reuseIdentifier:nil];
             cell.textLabel.font = [UIFont systemFontOfSize:16];
-            cell.textLabel.text = @"复制代理链接（给其他 App 用）";
+            cell.textLabel.text = @"复制代理链接";
             cell.textLabel.textColor = UIColor.systemBlueColor;
             cell.textLabel.textAlignment = NSTextAlignmentCenter;
             return cell;
@@ -1045,25 +1045,25 @@ static const uint16_t kYTPTestTargetPort   = 443;
     if (indexPath.section == YTPSectionAdvanced) {
         if (indexPath.row == 0) {
             return [self switchCellWithTitle:@"阻断 QUIC"
-                                      detail:@"拒掉 UDP 443，逼 App 回落 TCP"
+                                      detail:@"拒绝 UDP 443 流量，促使应用回退至 TCP"
                                       toggle:self.quicSwitch];
         }
 
         if (indexPath.row == 1) {
             return [self switchCellWithTitle:@"视频转发"
-                                      detail:@"视频地址改走本机端口，由插件经代理取流"
+                                      detail:@"视频地址改由本机端口转发，通过代理获取媒体流"
                                       toggle:self.videoSwitch];
         }
 
         if (indexPath.row == 2) {
             return [self switchCellWithTitle:@"全量改写视频地址"
-                                      detail:@"不看后缀/CDN，一律改写（仅当视频仍直连时开）"
+                                      detail:@"忽略后缀与 CDN 判定，改写全部媒体地址（仅当视频仍直连时启用）"
                                       toggle:self.videoAllSwitch];
         }
 
         if (indexPath.row == 3) {
             return [self switchCellWithTitle:@"启动提示"
-                                      detail:@"进入 App 时提示一次当前代理状态"
+                                      detail:@"启动应用时显示当前代理状态"
                                       toggle:self.noticeSwitch];
         }
 
@@ -1097,7 +1097,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         cell.textLabel.font = [UIFont systemFontOfSize:16];
 
         if (indexPath.row == 1) {
-            cell.textLabel.text = self.testing ? @"正在测速…" : @"测速与出口信息";
+            cell.textLabel.text = self.testing ? @"正在检测…" : @"延迟与出口检测";
             cell.textLabel.textColor = self.view.tintColor;
             if (self.testing) {
                 UIActivityIndicatorView *spinner =
@@ -1108,7 +1108,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             }
         } else if (indexPath.row == 2) {
-            cell.textLabel.text = @"端到端自检（真实 HTTPS）";
+            cell.textLabel.text = @"端到端检测（真实 HTTPS）";
             cell.textLabel.textColor = self.view.tintColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 3) {
@@ -1148,7 +1148,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
     if (indexPath.section == YTPSectionSwitch) {
         if (indexPath.row != 0) return 64.0;
         // 状态卡片：标题一行 + 摘要（可能两行），按实际内容撑高，不再固定 64 截断。
-        NSString *summary = self.statusSummary ?: @"点按测速，查看延迟与出口";
+        NSString *summary = self.statusSummary ?: @"点击检测延迟与出口信息";
         CGFloat width = MAX(160.0, tableView.bounds.size.width - 92.0);  // 减去左右边距与箭头
         CGRect rect = [summary boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX)
                                             options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
@@ -1229,7 +1229,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
             // 视频转发管 AVFoundation 的媒体，隧道层管自己建 TCP 的连接。
             // 分开列，用户能一眼看出是哪一层没生效。
             NSString *layers = [NSString stringWithFormat:
-                @"\n会话层（首页/列表）：%@\n隧道层（低级 CONNECT）：%@\n视频转发（AVFoundation）：%@\n系统代理层：%@\nconnect 命中：%d 次%@",
+                @"\n会话层（首页/列表）：%@\n隧道层（CONNECT）：%@\n视频转发（AVFoundation）：%@\n系统代理层：%@\nconnect 命中：%d 次%@",
                 (YTPSessionProxyInstalled() && [YTProxyConfig shared].enabled
                  && [YTProxyConfig shared].hookScope > YTP_SCOPE_OFF)
                     ? [NSString stringWithFormat:@"已启用（注入 %d 次 · 读字典 %d 次）",
@@ -1237,7 +1237,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
                     : @"未启用",
                 dead ? @"未挂载" : [NSString stringWithFormat:@"已挂载（%@）", summary],
                 ![YTProxyConfig shared].videoRelay
-                    ? @"已关闭"
+                    ? @"已停用"
                     : (![YTProxyConfig shared].enabled
                         ? @"代理未启用，暂不生效"
                         : YTPMediaRelayStatusLine()),
@@ -1245,41 +1245,41 @@ static const uint16_t kYTPTestTargetPort   = 443;
                     ? [NSString stringWithFormat:@"127.0.0.1:%d（被查询 %d 次 · 收到 %d 条）",
                        YTPLocalProxyListenerPort(), YTPSystemProxyHitCount(),
                        YTPLocalProxyTotalCount()]
-                    : @"尚未启动（视频请求过系统代理后才会起）",
+                    : @"尚未启动（视频请求系统代理后启动）",
                 YTPConnectHitCount(),
                 // 0 次很常见（CFNetwork 自建连接不走 connect），不解释一下会被当成故障
                 (YTPConnectHitCount() == 0 && [YTProxyConfig shared].hookScope > YTP_SCOPE_OFF)
-                    ? @"（很多 App 如此，属正常）" : @""];
+                    ? @"（多数应用如此，属正常现象）" : @""];
             return [NSString stringWithFormat:
-                    @"App：%@%@%@%@\n双指长按屏幕可再次打开本页，配置只在本 App 内生效",
+                    @"App：%@%@%@%@\n双指长按屏幕可再次打开本页，配置仅在本应用内生效",
                     YTPCurrentBundleID(), layers, lp,
-                    dead ? @"\n⚠️ 隧道层没挂上：自己建 TCP 的连接拦不到；会话层与视频转发不受影响" : @""];
+                    dead ? @"\n⚠️ 隧道层未加载：无法拦截应用直接创建的 TCP 连接；会话层与视频转发不受影响" : @""];
         }
         case YTPSectionServer:
-            return [NSString stringWithFormat:@"协议：%@。服务器支持 IP 或域名；用户名、密码留空即无认证。\n「复制代理链接」把当前配置拼成 socks5://… 放进剪贴板，在另一个 App 点「粘贴」即可导入（含账号密码）。\n⚠️ 保存后会自动关闭 App：NSURLSession 的代理字典在 session 建立时就固定下来了，已存在的长连接不会切换，重开才生效。",
+            return [NSString stringWithFormat:@"协议：%@。服务器地址支持 IP 或域名；用户名与密码留空表示不使用认证。\n「复制代理链接」将当前配置生成 socks5://… 并复制到剪贴板，可在其他应用中点「粘贴」导入（含账号密码）。\n⚠️ 保存后应用将自动关闭：NSURLSession 的代理配置在会话创建时即已固定，已有连接不会切换，需重新启动应用后生效。",
                     [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP（CONNECT 隧道）" : @"SOCKS5"];
         case YTPSectionAdvanced: {
             NSString *video;
             if (![YTProxyConfig shared].videoRelay) {
-                video = @"视频转发：已关闭 —— 视频会直连，国内网络下通常播不出来。";
+                video = @"视频转发：已停用 —— 视频流量将直连，当前网络环境下通常无法正常播放。";
             } else if (![YTProxyConfig shared].enabled) {
-                video = @"视频转发：等代理启用后才生效。";
+                video = @"视频转发：启用代理后生效。";
             } else {
                 video = [NSString stringWithFormat:@"视频转发：%@", YTPMediaRelayStatusLine()];
             }
             return [NSString stringWithFormat:
-                    @"阻断 QUIC：很多 App 默认走 HTTP/3（UDP 443），不拦会绕过代理直连。\n"
+                    @"QUIC 阻断：多数应用默认使用 HTTP/3（UDP 443），如不拦截将绕过代理直连。\n"
                     @"%@\n"
-                    @"视频转发只改判定为媒体的地址（m3u8/mp4/ts 等后缀、常见媒体 CDN、"
-                    @"含 /video/ 这类线索的路径），接口与图片不受影响；"
-                    @"地址看不出是媒体时才需要开「全量改写」。\n"
-                    @"Hook 范围：%@ —— 关掉之后代理一定不生效，只保留设置界面。",
+                    @"视频转发仅改写识别为媒体的地址（m3u8/mp4/ts 等后缀、常见媒体 CDN、"
+                    @"含 /video/ 等特征的路径），接口与图片不受影响；"
+                    @"仅当媒体地址无法识别时启用「全量改写」。\n"
+                    @"Hook 范围：%@ —— 关闭后代理不会生效，仅保留设置界面。",
                     video, YTPHookScopeName([YTProxyConfig shared].hookScope)];
         }
         case YTPSectionDiagnose:
             return self.testResult ?: [NSString stringWithFormat:
-                    @"测速会先量到代理的握手，再用真实 HTTPS 取一条出口信息（经 %@:%u）。\n"
-                    @"日志「基本」只写启动骨架和异常；排查时切到「完整」，平时用「基本」最流畅。",
+                    @"检测先测量代理握手，再通过真实 HTTPS 获取出口信息（经 %@:%u）。\n"
+                    @"日志「基本」仅记录启动状态与异常；排查时可切换至「完整」，日常使用「基本」性能更佳。",
                     kYTPTestTargetHost, (unsigned int)kYTPTestTargetPort];
         default:
             return nil;
@@ -1416,7 +1416,7 @@ static const CGFloat kYTPLogRowMax   = 88.0;   // 单行最多约 5 行，超长
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [UIPasteboard generalPasteboard].string = self.lines[(NSUInteger)indexPath.row];
-    YTPShowToast(@"已复制这一行");
+    YTPShowToast(@"已复制该行");
 }
 
 - (NSString *)logText {
@@ -1425,7 +1425,7 @@ static const CGFloat kYTPLogRowMax   = 88.0;   // 单行最多约 5 行，超长
         @"引擎：%@\n"
         @"Hook 范围：%@\n"
         @"代理协议：%@\n"
-        @"代理开关：%@\n"
+        @"代理状态：%@\n"
         @"日志等级：%@\n"
         @"日志文件：%@\n"
         @"写失败的路径：\n%@\n"
@@ -1434,13 +1434,13 @@ static const CGFloat kYTPLogRowMax   = 88.0;   // 单行最多约 5 行，超长
         YTPHookSummary(),
         YTPHookScopeName([YTProxyConfig shared].hookScope),
         [YTProxyConfig shared].proxyType == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
-        [YTProxyConfig shared].enabled ? @"开" : @"关",
+        [YTProxyConfig shared].enabled ? @"已启用" : @"已停用",
         YTPLogLevelName((YTPLogLevel)[YTProxyConfig shared].logLevel),
-        YTPLogFilePath() ?: @"（一个都没写成功，下面是内存缓冲）",
+        YTPLogFilePath() ?: @"（所有路径均写入失败，以下为内存缓冲内容）",
         YTPLogPathAttempts(),
         [YTProxyConfig shared].logLevel == YTPLogLevelNone
             // 等级=无 时下面这段很可能是上次会话留下的内容，别让用户以为现在还在记
-            ? @"（当前等级为「无」，不写新日志；下面是历史内容，切到「基本」或「完整」后才会继续追加）"
+            ? @"（当前日志等级为「无」，不会写入新日志；以下为历史内容，切换至「基本」或「完整」后继续记录）"
             : YTPLogTail(64 * 1024)];
     return text;
 }

@@ -787,7 +787,7 @@ static void ytp_mr_serve_one(int fd, NSString *requestLine,
     @autoreleasepool {
         stream.task = [session dataTaskWithRequest:request];
         if (!stream.task) {
-            NSData *text = [@"看不到响应" dataUsingEncoding:NSUTF8StringEncoding];
+            NSData *text = [@"无响应" dataUsingEncoding:NSUTF8StringEncoding];
             ytp_mr_send_response(fd, 502, @"text/plain", nil, text, (long long)text.length, headOnly);
             __sync_fetch_and_add(&gFailCount, 1);
             return;

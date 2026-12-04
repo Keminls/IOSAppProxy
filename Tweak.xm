@@ -79,7 +79,7 @@
 #define YTP_NOTICE_PROBE_HOST "cp.cloudflare.com"
 #define YTP_NOTICE_PROBE_PORT 443
 
-#define YTP_VERSION "2.3.5"
+#define YTP_VERSION "2.3.6"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -91,7 +91,7 @@ static NSString *g_engineName   = @"未挂载";
 static NSString *g_engineDetail = @"";
 
 NSString *YTPHookEngineName(void)  { return g_engineName; }
-NSString *YTPCurrentBundleID(void) { return [NSBundle mainBundle].bundleIdentifier ?: @"未知 App"; }
+NSString *YTPCurrentBundleID(void) { return [NSBundle mainBundle].bundleIdentifier ?: @"未知应用"; }
 
 NSString *YTPHookSummary(void) {
     if (g_engineDetail.length == 0) return g_engineName;
@@ -357,6 +357,7 @@ static void ytp_dns_cache_clear(void);
 static dispatch_queue_t ytp_work_queue(void);   // 定义在文件后面
 static void ytp_netwatch_kick(BOOL force, const char *why);
 static void ytp_netwatch_check(uint64_t gen);
+static void ytp_netwatch_mark_down(void);
 
 static pthread_mutex_t gBreakerLock   = PTHREAD_MUTEX_INITIALIZER;
 static int             gFailStreak    = 0;
@@ -405,7 +406,7 @@ static void *ytp_breaker_probe_thread(void *arg) {
         if (ok) {
             ytp_breaker_reset();
             YTPLogLine("connect: 代理已恢复，熔断提前解除");
-            YTPNotifyProxyRestored();
+            ytp_netwatch_kick(YES, "熔断恢复");   // 由网络监控统一弹带延迟的提示
             break;
         }
     }
@@ -432,12 +433,13 @@ static void ytp_breaker_note(BOOL success) {
     pthread_mutex_unlock(&gBreakerLock);
 
     if (closed) {
-        YTPNotifyProxyRestored();
+        ytp_netwatch_kick(YES, "代理恢复");   // 同样走带延迟的两行提示
     }
     if (opened) {
         YTPLogLine("connect: 连续失败，熔断 120 秒（这期间全部直连，代理恢复后自动解除）");
         YTPNotifyProxyDown();
-        ytp_netwatch_kick(NO, "熔断");   // 和退避探测合并，恢复时只提示一次
+        ytp_netwatch_mark_down();             // 恢复提示要等网络监控确认后才发
+        ytp_netwatch_kick(NO, "熔断");         // 和退避探测合并，恢复时只提示一次
         if (!gBreakerProbing) {
             gBreakerProbing = 1;
             pthread_attr_t attr;
@@ -522,9 +524,10 @@ static int             gNetHealthy    = 1;      // 没探测过之前不猜「�
 static int             gNetFailStreak = 0;
 static time_t          gNetNextAt     = 0;
 
-// 下面两个只在主队列上碰：SCNetworkReachability 必须和 run loop 在同一线程。
+// 下面三个只在主队列上碰：SCNetworkReachability 必须和 run loop 在同一线程。
 static char                     gNetReachHost[128] = {0};
 static SCNetworkReachabilityRef gNetReach = NULL;
+static NSString *               gPendingReconnectNotice = nil;  // 后台恢复时留到回前台补提示
 
 static void ytp_netwatch_reach_callback(SCNetworkReachabilityRef target,
                                         SCNetworkReachabilityFlags flags,
@@ -542,7 +545,7 @@ static void ytp_netwatch_sync_reachability(const ytp_hook_config *cfg) {
     // （dispatch_sync 在返回前执行，栈上的 hostBuf 始终有效）。
     const char *host = hostBuf;
 
-    dispatch_sync(dispatch_get_main_queue(), ^{
+    void (^setup)(void) = ^{
         if (gNetReach && strcmp(gNetReachHost, host) == 0) return;
 
         if (gNetReach) {
@@ -581,7 +584,11 @@ static void ytp_netwatch_sync_reachability(const ytp_hook_config *cfg) {
             SCNetworkReachabilitySetCallback(r, NULL, NULL);
             CFRelease(r);
         }
-    });
+    };
+
+    // 代理未启用时 seed() 就在主队列上调用：此时不能 dispatch_sync 自己，否则死锁。
+    if ([NSThread isMainThread]) setup();
+    else dispatch_sync(dispatch_get_main_queue(), setup);
 }
 
 /// 触发一次检查。force=YES 用于「回到前台 / 网络变化 / 熔断」——
@@ -602,6 +609,38 @@ static void ytp_netwatch_kick(BOOL force, const char *why) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                    ytp_work_queue(), ^{
         ytp_netwatch_check(gen);
+    });
+}
+
+/// 熔断打开时把监控状态标记为 down；提示已经由「代理已断开」发过，别重复。
+static void ytp_netwatch_mark_down(void) {
+    pthread_mutex_lock(&gNetLock);
+    gNetHealthy = 0;
+    gNetNextAt  = 0;                  // 下一次 kick 不再等退避
+    pthread_mutex_unlock(&gNetLock);
+}
+
+/// 代理恢复：和启动成功用同一套两行提示（状态+延迟 / 服务器地址）。
+/// 后台看不到屏幕提示，先记下来，回到前台再补一次。
+static void ytp_proxy_reconnected(double ms) {
+    YTPNotifyProxyStateSilent(YES);   // 状态置 up，并清掉断开提示的冷却
+
+    ytp_hook_config c;
+    YTPHookConfigSnapshot(&c);
+    NSString *endpoint = [NSString stringWithFormat:@"%@://%s:%u",
+                          c.type == YTPProxyTypeHTTP ? @"http" : @"socks5",
+                          c.host, (unsigned int)c.port];
+    NSString *msg = (ms >= 0)
+        ? [NSString stringWithFormat:@"代理已连接，延迟%dms\n%@", (int)ms, endpoint]
+        : [NSString stringWithFormat:@"代理已连接\n%@", endpoint];
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+            YTPNotifyTweakReady(msg);
+        } else {
+            gPendingReconnectNotice = msg;
+            YTPLogDebug("net: 后台恢复，连接提示留到回到前台再显示");
+        }
     });
 }
 
@@ -645,10 +684,19 @@ static void ytp_netwatch_check(uint64_t gen) {
             ytp_dns_cache_clear();        // 换网后代理域名可能指向新 IP
             ytp_breaker_reset();          // 立刻恢复代理，不再等熔断冷却
             int port = YTPLocalProxyRebuild();
-            YTPLogLine("net: 代理已恢复，自动重连（%.0f ms，监听=%d）", ms, port);
-            YTPNotifyProxyRestored();
+            YTPLogLine("net: 代理已连接，自动重连（%.0f ms，监听=%d）", ms, port);
+            ytp_proxy_reconnected(ms);
         } else {
             YTPLogDebug("net: 代理正常（%.0f ms）", ms);
+        }
+
+        // 正常态也每 30 秒复查一次，才能主动发现「代理突然断开」并提示。
+        // 后台不排（系统挂起时定时器不可靠），回前台会立刻 kick。
+        if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30ull * NSEC_PER_SEC),
+                           ytp_work_queue(), ^{
+                ytp_netwatch_check(gen);
+            });
         }
         return;
     }
@@ -674,7 +722,7 @@ static void ytp_netwatch_check(uint64_t gen) {
 }
 
 /// 启动探测的结论直接作为监控初始态：不重复弹提示，
-/// 但把状态定成 down，后面恢复时才弹得出「代理已恢复」。
+/// 但把状态定成 down，后面恢复时才弹得出「代理已连接」。
 static void ytp_netwatch_seed(BOOL healthy) {
     YTPNotifyProxyStateSilent(healthy);
 
@@ -682,12 +730,22 @@ static void ytp_netwatch_seed(BOOL healthy) {
     gNetHealthy = healthy ? 1 : 0;
     gNetFailStreak = healthy ? 0 : 1;
     gNetNextAt = healthy ? 0 : (time(NULL) + 15);
+    uint64_t gen = gNetGeneration;
     pthread_mutex_unlock(&gNetLock);
 
     ytp_hook_config cfg;
     YTPHookConfigSnapshot(&cfg);
     ytp_netwatch_sync_reachability(&cfg);
-    if (!healthy) ytp_netwatch_kick(NO, "启动失败");
+
+    if (!healthy) {
+        ytp_netwatch_kick(NO, "启动失败");
+    } else if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+        // 正常态也定时复查，代理突然断开时才能主动提示。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30ull * NSEC_PER_SEC),
+                       ytp_work_queue(), ^{
+            ytp_netwatch_check(gen);
+        });
+    }
 }
 
 static int ytp_connect_impl(int fd, const struct sockaddr *addr, socklen_t len) {
@@ -1382,7 +1440,7 @@ void YTPHookRescan(void) {
                 g_engineDetail = [NSString stringWithFormat:@"%d 处", gPatched];
             } else {
                 g_engineName   = @"未挂载";
-                g_engineDetail = @"这些镜像里没有可改写的导入槽位";
+                g_engineDetail = @"未找到可改写的导入表项";
             }
         }
     });
@@ -1411,7 +1469,7 @@ static void ytp_install_hooks(void) {
 
     if (cfg.scope <= YTP_SCOPE_OFF) {
         g_engineName   = @"未挂载";
-        g_engineDetail = @"已手动关闭 hook";
+        g_engineDetail = @"Hook 已手动关闭";
         YTPLogLine("hook: 范围=关闭，本进程不拦截任何网络");
         return;
     }
@@ -1473,10 +1531,10 @@ static void ytp_install_hooks(void) {
     // ③ 两条路都没成
     g_engineName = @"未挂载";
     if (gAuthBlocked > 0) {
-        g_engineDetail = @"App 是 arm64e，请换 arm64e 版 dylib";
+        g_engineDetail = @"当前进程为 arm64e 架构，请使用 arm64e 版本";
         YTPLogLine("got: 命中的都是 arm64e 认证槽位，arm64 版没法签名 —— 请改用 arm64e 版 dylib");
     } else {
-        g_engineDetail = @"这些镜像里没有可改写的导入槽位";
+        g_engineDetail = @"未找到可改写的导入表项";
         YTPLogLine("got: 一处都没换上。可以把「Hook 范围」改成「仅主程序」再试，或看上面每个镜像的扫描结果");
     }
 }
@@ -1728,7 +1786,7 @@ static void ytp_install_body(void) {
                 // 地址单独一行，窄屏也不会把「ms」挤成孤零零的第三行。
                 NSString *msg = (ms >= 0)
                     ? [NSString stringWithFormat:@"代理已连接，延迟%dms\n%@", (int)ms, endpoint]
-                    : [NSString stringWithFormat:@"代理连不上\n%@", endpoint];
+                    : [NSString stringWithFormat:@"代理连接失败\n%@", endpoint];
 
                 dispatch_async(dispatch_get_main_queue(), ^{
                     ytp_hook_config c2;
@@ -1804,6 +1862,13 @@ static void ytp_install_wake_observer(void) {
         ytp_dns_cache_clear();
         ytp_breaker_reset();
 
+        // 后台恢复时屏幕提示看不到，留到这一刻补发（和启动成功同一格式）。
+        if (gPendingReconnectNotice) {
+            NSString *pending = gPendingReconnectNotice;
+            gPendingReconnectNotice = nil;
+            YTPNotifyTweakReady(pending);
+        }
+
         dispatch_async(ytp_work_queue(), ^{
             // 每次回前台都无条件重建监听，不赌 SO_ACCEPTCONN 的判断：
             // 内核有时会保留 LISTEN 态、accept 却已经永久阻塞，Heal 会看漏。
@@ -1819,8 +1884,8 @@ static void ytp_install_wake_observer(void) {
             }
 
             // 用户典型场景：原来连不上 → 切出去开代理 → 回来。
-            // 复查交给网络监控：通了自动清熔断/重建监听/弹「代理已恢复」，
-            // 不通则继续退避重试，不再只是在日志里写一行。
+            // 复查交给网络监控：通了自动清熔断/重建监听，并按启动格式提示
+            // 「代理已连接，延迟 Nms / 服务器地址」；不通则继续退避重试。
             ytp_netwatch_kick(YES, "回到前台");
         });
     }];
@@ -1844,7 +1909,7 @@ __attribute__((constructor)) static void ytp_init(void) {
     @autoreleasepool {
 #if YTP_SAFE_MODE
         g_engineName   = @"安全模式";
-        g_engineDetail = @"未做任何 hook";
+        g_engineDetail = @"未启用任何 Hook";
         YTPLogLine("ctor: SAFE_MODE，跳过全部 hook");
 #else
         // ① 高层代理：必须在 App 创建第一个 NSURLSession 之前同步装好。

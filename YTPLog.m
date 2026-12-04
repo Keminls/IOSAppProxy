@@ -328,7 +328,7 @@ NSString *YTPLogPathAttempts(void) {
     snprintf(copy, sizeof(copy), "%s", gAttempts);
     pthread_mutex_unlock(&gLogLock);
 
-    if (!copy[0]) return @"（没有失败的路径）";
+    if (!copy[0]) return @"（无写入失败的路径）";
     return [NSString stringWithUTF8String:copy] ?: @"";
 }
 
@@ -371,7 +371,7 @@ NSString *YTPLogTail(NSUInteger maxBytes) {
 
     NSString *buffered = YTPLogBufferText();
     if (buffered.length > 0) {
-        return [NSString stringWithFormat:@"（日志文件不可写，下面是内存缓冲）\n%@", buffered];
+        return [NSString stringWithFormat:@"（日志文件不可写，以下为内存缓冲）\n%@", buffered];
     }
     return @"（日志尚未建立）";
 }

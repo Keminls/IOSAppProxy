@@ -281,10 +281,10 @@ static void ytp_http_report(const char *label, const char *url, const ytp_http_r
 /// 从 Cloudflare 的 trace 纯文本里抠出「出口 IP · 地区 · 节点」。
 /// 格式是每行 k=v：ip=1.2.3.4 / loc=JP / colo=NRT。
 static NSString *ytp_exit_summary(const char *body) {
-    if (!body || !body[0]) return @"（未取到出口信息）";
+    if (!body || !body[0]) return @"（未获取到出口信息）";
 
     NSString *text = [NSString stringWithUTF8String:body];
-    if (!text.length) return @"（未取到出口信息）";
+    if (!text.length) return @"（未获取到出口信息）";
 
     NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithCapacity:4];
     for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
@@ -299,7 +299,7 @@ static NSString *ytp_exit_summary(const char *body) {
     NSString *ip    = fields[@"ip"];
     NSString *loc   = fields[@"loc"];
     NSString *colo  = fields[@"colo"];
-    if (!ip.length) return @"（未取到出口信息）";
+    if (!ip.length) return @"（未获取到出口信息）";
 
     NSMutableArray *bits = [NSMutableArray array];
     [bits addObject:ip];
@@ -344,11 +344,11 @@ static void ytp_quick_self_test(BOOL notify) {
                ytp_exit_summary(trace.body), base.totalMs];
     } else if (base.ok) {
         msg = [NSString stringWithFormat:
-               @"⚠️ 部分站点不通（%.0f ms 通，另一条失败：%s）\n可能是上游按域名选路",
+               @"⚠️ 部分站点不可达（%.0f ms 成功，另一条失败：%s）\n可能是上游按域名选路",
                base.totalMs, second.err];
     } else {
         msg = [NSString stringWithFormat:
-               @"❌ 代理不通：%s\n核对协议与端口（HTTP 一般 7890 / SOCKS5 一般 7891）",
+               @"❌ 代理不可用：%s\n请核对协议与端口（HTTP 通常为 7890，SOCKS5 通常为 7891）",
                base.err];
     }
 
@@ -377,7 +377,7 @@ void YTPProbeFetchExitInfo(void (^completion)(NSString *summary)) {
                         ytp_exit_summary(r.body), r.totalMs, r.dnsMs, r.connMs, r.tlsMs, r.ttfbMs,
                         r.proto];
             } else {
-                text = [NSString stringWithFormat:@"测速失败：%s", r.err];
+                text = [NSString stringWithFormat:@"检测失败：%s", r.err];
             }
 
             YTPLogDebug("speed: %s", text.UTF8String);

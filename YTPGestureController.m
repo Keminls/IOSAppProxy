@@ -242,7 +242,7 @@ UIViewController *YTPTopViewController(void) {
 
         UIViewController *host = YTPTopViewController();
         if (!host) {
-            YTPShowToast(@"界面还没准备好，稍后再试");
+            YTPShowToast(@"界面尚未就绪，请稍后重试");
             return;
         }
 

@@ -371,19 +371,19 @@ static NSString *ytp_run_proxy_test_inner(NSString *proxyHost, uint16_t proxyPor
                                           NSInteger proxyType,
                                           NSString *targetHost, uint16_t targetPort,
                                           NSTimeInterval timeout) {
-    if (proxyHost.length == 0) return @"❌ 代理服务器为空";
-    if (proxyPort == 0)        return @"❌ 代理端口无效";
+    if (proxyHost.length == 0) return @"❌ 代理服务器地址为空";
+    if (proxyPort == 0)        return @"❌ 代理端口号无效";
 
     NSTimeInterval begin = [NSDate timeIntervalSinceReferenceDate];
 
     struct in_addr proxyAddr;
     if (!ytp_resolve_ipv4(proxyHost.UTF8String, &proxyAddr)) {
-        return [NSString stringWithFormat:@"❌ 解析不了代理地址 %@", proxyHost];
+        return [NSString stringWithFormat:@"❌ 无法解析代理地址 %@", proxyHost];
     }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        return [NSString stringWithFormat:@"❌ 创建 socket 失败：%s", strerror(errno)];
+        return [NSString stringWithFormat:@"❌ 创建套接字失败：%s", strerror(errno)];
     }
 
     struct timeval tv;
@@ -407,10 +407,10 @@ static NSString *ytp_run_proxy_test_inner(NSString *proxyHost, uint16_t proxyPor
     if (!ok) {
         close(fd);
         if (e == ETIMEDOUT) {
-            return [NSString stringWithFormat:@"❌ 连 %@:%u 超时（%.0f 秒）\n检查手机与代理是否同一网段、代理是否允许局域网接入",
+            return [NSString stringWithFormat:@"❌ 连接 %@:%u 超时（%.0f 秒）\n请确认设备与代理处于同一网段，且代理允许局域网接入",
                     proxyHost, (unsigned int)proxyPort, timeout];
         }
-        return [NSString stringWithFormat:@"❌ 连不上 %@:%u（%s）\n检查手机与代理是否同一网段、代理是否允许局域网接入",
+        return [NSString stringWithFormat:@"❌ 无法连接 %@:%u（%s）\n请确认设备与代理处于同一网段，且代理允许局域网接入",
                 proxyHost, (unsigned int)proxyPort, strerror(e)];
     }
 
@@ -418,14 +418,14 @@ static NSString *ytp_run_proxy_test_inner(NSString *proxyHost, uint16_t proxyPor
                                      user.UTF8String, pass.UTF8String);
     if (!handshakeOK) {
         close(fd);
-        return [NSString stringWithFormat:@"❌ 已连上 %@:%u，但 %@ 握手/认证失败\n确认端口对应的协议、账号密码是否正确",
+        return [NSString stringWithFormat:@"❌ 已连接 %@:%u，但 %@ 握手或认证失败\n请确认端口对应的协议及账号密码是否正确",
                 proxyHost, (unsigned int)proxyPort,
                 proxyType == YTPProxyTypeHTTP ? @"HTTP 代理" : @"SOCKS5"];
     }
 
     close(fd);
     NSTimeInterval cost = ([NSDate timeIntervalSinceReferenceDate] - begin) * 1000.0;
-    return [NSString stringWithFormat:@"✅ 代理可用 %.0f ms（%@ 经 %@:%u 访问 %@:%u）",
+    return [NSString stringWithFormat:@"✅ 代理可用，延迟 %.0f ms（%@ 经 %@:%u 访问 %@:%u）",
             cost, proxyType == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
             proxyHost, (unsigned int)proxyPort, targetHost, (unsigned int)targetPort];
 }
