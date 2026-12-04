@@ -853,7 +853,15 @@ static int             gLpListenFD   = -1;   // -1 = 当前没有可用监听，
 static int             gLpListenPort = 0;    // 与 gLpListenFD 同生共死
 static int             gLpPrefPort   = 0;    // 上次用过的端口：重建时优先绑回同一个
 static int64_t         gLpNextTryAt  = 0;    // bind 失败冷却，别每条连接都撞一次
+static uint64_t        gLpListenEpoch = 0;   // 监听世代号：重建时让旧 accept 线程的收尾失效
 static pthread_mutex_t gLpListenLock = PTHREAD_MUTEX_INITIALIZER;
+
+// accept 线程的参数。带上世代号，避免「旧线程退出时把刚建好的新 socket 关掉」：
+// 内核复用 fd 号后，光比较 fd 数值分不出新旧。
+typedef struct {
+    int      fd;
+    uint64_t epoch;
+} ytp_lp_listener_arg;
 
 // 哪些 accept 错误该重试。
 //
@@ -892,7 +900,11 @@ static BOOL ytp_lp_fd_listening(int fd) {
 }
 
 static void *ytp_lp_accept_loop(void *arg) {
-    int lfd = (int)(intptr_t)arg;
+    ytp_lp_listener_arg *la = (ytp_lp_listener_arg *)arg;
+    int lfd = la->fd;
+    uint64_t epoch = la->epoch;
+    free(la);
+
     YTPSetBypassHook(YES);
 
     useconds_t backoff = 20 * 1000;          // 20ms 起步，最多 200ms，别空转烧 CPU
@@ -962,13 +974,16 @@ static void *ytp_lp_accept_loop(void *arg) {
     // 收尾：标记「待重建」，然后由**自己**关掉这个 fd。
     // 谁 open 谁 close —— 自愈线程绝不碰别人的 fd，
     // 否则 fd 号被内核复用后会误关一条正在传数据的连接。
+    // 世代号不匹配说明已经有新监听接管了，别动全局状态，也别 close
+    // （这个 fd 号可能已经被新监听复用，close 掉就是关新的）。
     pthread_mutex_lock(&gLpListenLock);
-    if (gLpListenFD == lfd) {
+    BOOL stale = (gLpListenEpoch != epoch);
+    if (!stale && gLpListenFD == lfd) {
         gLpListenFD   = -1;
         gLpListenPort = 0;
     }
     pthread_mutex_unlock(&gLpListenLock);
-    close(lfd);
+    if (!stale) close(lfd);
     return NULL;
 }
 
@@ -1021,13 +1036,26 @@ static int ytp_lp_open_listener_locked(void) {
         return 0;
     }
 
+    // 每次建监听都换一个世代号。强制重建时旧 accept 线程会被 shutdown 踢醒，
+    // 它醒来后若发现世代号变了，就只退出、不碰全局状态、不 close fd。
+    uint64_t epoch = ++gLpListenEpoch;
+    ytp_lp_listener_arg *la = (ytp_lp_listener_arg *)calloc(1, sizeof(*la));
+    if (!la) {
+        close(lfd);
+        gLpNextTryAt = (int64_t)time(NULL) + 3;
+        return 0;
+    }
+    la->fd = lfd;
+    la->epoch = epoch;
+
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t th;
-    int rc = pthread_create(&th, &attr, ytp_lp_accept_loop, (void *)(intptr_t)lfd);
+    int rc = pthread_create(&th, &attr, ytp_lp_accept_loop, la);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
+        free(la);
         close(lfd);
         gLpNextTryAt = (int64_t)time(NULL) + 3;
         ytp_lp_log("监听：accept 线程起不来（rc=%d），3 秒后重试", rc);
@@ -1089,6 +1117,37 @@ int YTPLocalProxyHeal(void) {
 
     pthread_mutex_unlock(&gLpListenLock);
     return YTPLocalProxyEnsureListener();
+}
+
+int YTPLocalProxyRebuild(void) {
+    ytp_hook_config cfg;
+    YTPHookConfigSnapshot(&cfg);
+    if (!cfg.ready || !cfg.enabled || cfg.scope <= YTP_SCOPE_OFF) return 0;
+
+    // 全程持锁：看护线程每 6 秒也会查 gLpListenFD < 0 就抢建，
+    // 中间放锁会让它先建一个随机端口，旧端口就丢了。
+    pthread_mutex_lock(&gLpListenLock);
+
+    // 摘掉旧监听，并推进世代号。旧 accept 线程醒来后发现世代号变了，
+    // 就只安静退出 —— 不 close fd、不动全局状态。
+    // fd 由本函数接手关闭，避免「旧线程 close 掉的正好是内核复用给新 socket 的号」。
+    int oldfd   = gLpListenFD;
+    int oldport = gLpListenPort;
+    gLpListenFD    = -1;
+    gLpListenPort  = 0;
+    gLpListenEpoch++;                         // 作废旧线程
+
+    if (oldfd >= 0) {
+        shutdown(oldfd, SHUT_RDWR);           // 唤醒阻塞在 accept 的旧线程
+        close(oldfd);                         // 旧 socket 归本函数关
+    }
+
+    gLpNextTryAt = 0;                         // 强制重建不受冷却限制
+    int port = ytp_lp_open_listener_locked(); // 优先绑回 gLpPrefPort = oldport
+    pthread_mutex_unlock(&gLpListenLock);
+
+    YTPLogDebug("lp: 唤醒后监听已重建 %d → %d", oldport, port);
+    return port;
 }
 
 // 看护线程：每 6 秒看一眼，只有「没有监听」时才真的做事（一次判断，零系统调用）。

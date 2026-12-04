@@ -282,13 +282,44 @@ UIViewController *YTPTopViewController(void) {
     label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     label.textColor = UIColor.whiteColor;
     label.textAlignment = NSTextAlignmentCenter;
-    label.numberOfLines = 0;
     label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.82];
     label.layer.cornerRadius = 10;
     label.layer.masksToBounds = YES;
 
-    CGSize size = [label sizeThatFits:CGSizeMake(MIN(300.0, host.bounds.size.width - 40.0), CGFLOAT_MAX)];
-    label.frame = CGRectMake(0, 0, size.width + 28.0, size.height + 20.0);
+    // 启动提示是两行：第一行「代理已连接，延迟 Nms」，第二行具体地址。
+    // 用富文本分别设字号 / 颜色，地址小一档、淡一点，主次一眼看清。
+    // 其他 toast（设置界面 those）是单行纯文本，走原样。
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    if (lines.count > 1) {
+        NSMutableAttributedString *rich = [[NSMutableAttributedString alloc] init];
+        [rich appendAttributedString:[[NSAttributedString alloc]
+            initWithString:lines[0]
+                attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightMedium],
+                              NSForegroundColorAttributeName: UIColor.whiteColor }]];
+        for (NSUInteger i = 1; i < lines.count; i++) {
+            [rich appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+            [rich appendAttributedString:[[NSAttributedString alloc]
+                initWithString:lines[i]
+                    attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:11 weight:UIFontWeightRegular],
+                                  NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.72] }]];
+        }
+        label.attributedText = rich;
+        label.numberOfLines = (NSInteger)lines.count;
+        label.lineBreakMode = NSLineBreakByTruncatingMiddle;  // 地址太长时截中间，保留头尾的协议和端口
+    } else {
+        label.text = text;
+        // 单行场景也不让长文案折成两行再压住内容：跟随屏宽、必要时缩字号。
+        label.numberOfLines = 1;
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.75;
+    }
+
+    // 宽度跟着屏幕走，而不是写死 300pt；左右各留 12pt。
+    CGFloat maxWidth = host.bounds.size.width - 24.0;
+    CGSize size = [label sizeThatFits:CGSizeMake(maxWidth, CGFLOAT_MAX)];
+    size.width = MIN(size.width, maxWidth);
+    label.frame = CGRectMake(0, 0, size.width + 24.0, size.height + 18.0);
     label.center = CGPointMake(host.bounds.size.width / 2.0, host.bounds.size.height - 130.0);
     label.userInteractionEnabled = NO;
 

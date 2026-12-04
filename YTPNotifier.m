@@ -43,6 +43,12 @@ static void ytp_notify_mark(NSString *key) {
     [ud setDouble:[NSDate timeIntervalSinceReferenceDate] forKey:key];
 }
 
+/// 屏幕提示现在分两行（状态 / 地址），中间是换行符。
+/// 日志是「一行一条」的格式，直接写 \n 会把一条记录劈成两行、还丢掉时间戳。
+static NSString *ytp_notify_one_line(NSString *text) {
+    return [text stringByReplacingOccurrencesOfString:@"\n" withString:@" / "];
+}
+
 /// App 在后台时（看不到 toast）才发系统通知。
 /// 前台不发：iOS 前台投递本地通知要靠 UNUserNotificationCenterDelegate，
 /// 而那个 delegate 是宿主 App（YouTube）自己的，我们抢过来会破坏它原有的通知行为。
@@ -98,14 +104,14 @@ void YTPNotifyTweakReady(NSString *serverText) {
                 return;
             }
             ytp_notify_mark(kLastReadyKey);
-            YTPLogLine("notify: %s", serverText.UTF8String);
+            YTPLogLine("notify: %s", ytp_notify_one_line(serverText).UTF8String);
             YTPShowNotice(serverText);      // 屏幕提示，4 秒，看得清
         } else {
             // 后台：YouTube 这类 App 会被系统反复拉起，这里必须保持长冷却
             if (!ytp_notify_allowed(kLastReadyKey, kReadyGap)) return;
             ytp_notify_mark(kLastReadyKey);
-            YTPLogLine("notify: %s（后台）", serverText.UTF8String);
-            ytp_notify_post_system(@"IOSAppProxy", serverText, @"iosappproxy.ready");
+            YTPLogLine("notify: %s（后台）", ytp_notify_one_line(serverText).UTF8String);
+            ytp_notify_post_system(@"IOSAppProxy", ytp_notify_one_line(serverText), @"iosappproxy.ready");
         }
     });
 }
@@ -115,7 +121,7 @@ void YTPNotifyTweakDisabled(NSString *reason) {
     ytp_notify_mark(kLastDisabledKey);
 
     NSString *text = reason.length ? reason : @"代理未启用";
-    YTPLogLine("notify: %s", text.UTF8String);
+    YTPLogLine("notify: %s", ytp_notify_one_line(text).UTF8String);
 
     // 关掉代理是用户自己的选择，不值得弹系统通知，屏幕上提一句就够
     YTPShowToast(text);

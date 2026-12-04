@@ -67,6 +67,12 @@ FOUNDATION_EXPORT int YTPLocalProxyListenerPort(void);
 /// 锁屏 / 唤醒、Wi-Fi 重连之后调用。返回当前可用的监听端口，0 表示没起来。
 FOUNDATION_EXPORT int YTPLocalProxyHeal(void);
 
+/// 强制重建：每次回到前台无条件拆掉旧监听、绑回原端口再起 accept 线程。
+/// 与 Heal 的区别：不依赖 SO_ACCEPTCONN 判断。内核有时保留了 LISTEN 态、
+/// accept 却已经永久阻塞，Heal 会误判为「还活着」；强制重建不赌这个。
+/// 已建立的 TCP 连接不受影响，只影响重建那一瞬间的**新**连接（几十毫秒）。
+FOUNDATION_EXPORT int YTPLocalProxyRebuild(void);
+
 /// 启动看护线程：每 6 秒确认一次监听还在，断了自动重建。
 /// 只做一次判断，正常情况下不产生任何系统调用。
 FOUNDATION_EXPORT void YTPLocalProxyWatchStart(void);

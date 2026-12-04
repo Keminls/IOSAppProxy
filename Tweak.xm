@@ -78,7 +78,7 @@
 #define YTP_NOTICE_PROBE_HOST "cp.cloudflare.com"
 #define YTP_NOTICE_PROBE_PORT 443
 
-#define YTP_VERSION "2.2.0"
+#define YTP_VERSION "2.2.1"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u
@@ -1519,9 +1519,11 @@ static void ytp_install_body(void) {
                 YTPLogDebug("notice: 启动探测 %s %.0f ms %s",
                             endpoint.UTF8String, ms, ms >= 0 ? "" : err);
 
+                // 两行：第一行说状态与延迟，第二行给具体地址。
+                // 地址单独一行，窄屏也不会把「ms」挤成孤零零的第三行。
                 NSString *msg = (ms >= 0)
-                    ? [NSString stringWithFormat:@"已连接代理：%@，延迟 %.0f ms", endpoint, ms]
-                    : [NSString stringWithFormat:@"代理连不上：%@", endpoint];
+                    ? [NSString stringWithFormat:@"代理已连接，延迟%dms\n%@", (int)ms, endpoint]
+                    : [NSString stringWithFormat:@"代理连不上\n%@", endpoint];
 
                 dispatch_async(dispatch_get_main_queue(), ^{
                     ytp_hook_config c2;
@@ -1598,7 +1600,9 @@ static void ytp_install_wake_observer(void) {
         ytp_breaker_reset();
 
         dispatch_async(ytp_work_queue(), ^{
-            int port = YTPLocalProxyHeal();
+            // 每次回前台都无条件重建监听，不赌 SO_ACCEPTCONN 的判断：
+            // 内核有时会保留 LISTEN 态、accept 却已经永久阻塞，Heal 会看漏。
+            int port = YTPLocalProxyRebuild();
 
             // 唤醒后立刻量一次代理：这一行能直接把责任分清 ——
             // 代理可用而 App 还是打不开，问题在 App 自己的连接池；
