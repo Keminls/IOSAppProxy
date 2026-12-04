@@ -56,4 +56,4 @@ zipfile.ZipFile('$ZIP').extractall('$OUT')
 fi
 
 echo "=== 解压结果 ==="
-find "$OUT" -type f \( -name '*.dylib' -o -name '*.deb' \) -print -exec ls -l {} \;
+ls -l "$OUT"/*.dylib "$OUT"/*.deb 2>/dev/null || true
