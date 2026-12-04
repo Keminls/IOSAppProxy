@@ -341,6 +341,12 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 
 ## 更新记录
 
+### v2.3.8
+
+- **删除重复的「端到端检测」**：它和顶部状态卡的「延迟与出口检测」都是经代理发真实 HTTPS + 取出口信息，结论重复且结果只在日志里。设置页移除该入口，同时删掉启动 3 秒的自动自检（`self:` 系列日志）；启动连通性仍由启动提示负责，手动检测保留「延迟与出口检测」一项。
+- **合并重复的握手实现**：测速的 `ytp_run_proxy_test_inner` 与后台探测的 `YTPProbeOnce` 原本是两份近乎相同的「解析 → 建连 → 握手」代码，现在抽成同一个核心，对外文案与返回值不变。
+- **网页组件识别补位**：用户确认打开过网页但日志没有浏览器记录，说明 X 未走 `openURL` / `presentViewController`。新增 `WKWebView loadRequest:` 与 `SFSafariViewController viewDidAppear:` 两个观察点，并延迟重试安装（WebKit / SafariServices 可能懒加载），日志会写明页面由哪个组件、哪个进程加载。
+
 ### v2.3.7
 
 - **修复日志页偶发「日志编码异常」**：日志写入按 UTF-8 字符边界截断，不再把半个汉字写进文件；日志页读尾部时多读 8 字节并对齐到换行边界，64KB 切点落在汉字中间也不会让整段解码失败。极端情况下退回本次会话的内存缓冲，不再整页空白。

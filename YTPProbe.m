@@ -13,7 +13,6 @@
 #import "YTPProbe.h"
 
 #import "YTPHookConfig.h"
-#import "YTPGestureController.h"
 #import "YTPLocalProxy.h"
 #import "YTPLog.h"
 #import "YTPMediaRelay.h"
@@ -144,13 +143,10 @@ static void ytp_probe_report(const char *label, const char *host, uint16_t port,
     }
 }
 
-#pragma mark - 端到端自检（真实 HTTPS）
+#pragma mark - 真实 HTTPS（出口检测用）
 
-// 前面那个 YTPProbeOnce 只能证明「到代理的 CONNECT 握手通」，证明不了
-// 「数据能不能真的流过去」。而用户遇到的恰恰是后者：握手 90 ms，页面照样白屏。
-// 所以这里直接用 NSURLSession 发一条真实 HTTPS 请求 —— 和 X 走的完全是
-// 同一条路（CFNetwork + 同一份代理字典），再用 task metrics 把时间拆开：
-// DNS / 连接 / TLS / 首包，哪一段炸了一眼就能看到。
+// YTPProbeOnce 只能证明 CONNECT 握手通；出口检测要走一条真实 HTTPS，
+// 用 task metrics 把 DNS / 连接 / TLS / 首包拆开，和 App 走同一条 CFNetwork 路径。
 
 typedef struct {
     int    ok;          // 1 = 拿到响应
@@ -261,23 +257,6 @@ static void ytp_http_get(NSString *url, NSDictionary *proxy,
     [session finishTasksAndInvalidate];
 }
 
-static void ytp_http_report(const char *label, const char *url, const ytp_http_result *r) {
-    if (!r->ok) {
-        YTPLogLine("self: ❌ %s %s 失败：%s（总耗时 %.0f ms）",
-                   label, url, r->err, r->totalMs);
-        return;
-    }
-    YTPLogDebug("self: ✅ %s %s %d，总耗时 %.0f ms（DNS %.0f / 连接 %.0f / TLS %.0f / 首包 %.0f）proto=%s",
-               label, url, r->status, r->totalMs,
-               r->dnsMs, r->connMs, r->tlsMs, r->ttfbMs, r->proto);
-
-    // 握手快、首包慢 = 代理收下了 CONNECT 但没把数据转过去（常见于上游节点挂了）
-    if (r->ttfbMs > 3000) {
-        YTPLogLine("self: ⚠️ %s 首包 %.0f ms —— 隧道建起来了但数据迟迟不回，"
-                   "问题在上游转发，不在本地建连", url, r->ttfbMs);
-    }
-}
-
 /// 从 Cloudflare 的 trace 纯文本里抠出「出口 IP · 地区 · 节点」。
 /// 格式是每行 k=v：ip=1.2.3.4 / loc=JP / colo=NRT。
 static NSString *ytp_exit_summary(const char *body) {
@@ -308,61 +287,6 @@ static NSString *ytp_exit_summary(const char *body) {
     return [bits componentsJoinedByString:@" · "];
 }
 
-/// 启动 3 秒后自动跑一次：把「代理到底生不生效」变成一条明确的结论。
-///
-/// 两个端点都是中性的连通性检查（generate_204，几十字节），不绑任何具体 App；
-/// 任意 App 走的都是同一条 CFNetwork 路径，所以这条结论对所有 App 都成立。
-static void ytp_quick_self_test(BOOL notify) {
-    ytp_hook_config cfg;
-    YTPHookConfigSnapshot(&cfg);
-    if (!cfg.ready || !cfg.enabled) return;
-
-    NSDictionary *d = YTPSessionProxyDictionaryIgnoringScope();
-    if (!d) return;
-
-    YTPLogDebug("self: 开始端到端自检（%s %s:%u，范围=%s）",
-               cfg.type == YTPProxyTypeHTTP ? "http" : "socks5",
-               cfg.host, (unsigned int)cfg.port,
-               cfg.scope > YTP_SCOPE_OFF ? "参与注入" : "关闭（仅测试配置）");
-
-    ytp_http_result base, second, trace;
-    ytp_http_get(@"https://cp.cloudflare.com/generate_204", d, 12.0, &base);
-    ytp_http_report("基线", "cp.cloudflare.com", &base);
-
-    ytp_http_get(@"https://www.gstatic.com/generate_204", d, 12.0, &second);
-    ytp_http_report("对照", "www.gstatic.com", &second);
-
-    ytp_http_get(@"https://www.cloudflare.com/cdn-cgi/trace", d, 12.0, &trace);
-    if (trace.ok) {
-        YTPLogDebug("self: 出口信息 %s（%.0f ms）",
-                   ytp_exit_summary(trace.body).UTF8String, trace.totalMs);
-    }
-
-    NSString *msg;
-    if (base.ok && second.ok) {
-        msg = [NSString stringWithFormat:@"✅ 代理可用 · 出口 %@ · 往返 %.0f ms",
-               ytp_exit_summary(trace.body), base.totalMs];
-    } else if (base.ok) {
-        msg = [NSString stringWithFormat:
-               @"⚠️ 部分站点不可达（%.0f ms 成功，另一条失败：%s）\n可能是上游按域名选路",
-               base.totalMs, second.err];
-    } else {
-        msg = [NSString stringWithFormat:
-               @"❌ 代理不可用：%s\n请核对协议与端口（HTTP 通常为 7890，SOCKS5 通常为 7891）",
-               base.err];
-    }
-
-    YTPLogDebug("self: 结论 %s", msg.UTF8String);
-
-    // 自动跑的那一次不弹提示：启动时已经有一条「已连接代理：…」了，
-    // 再来一条「代理可用 · 出口 …」就是重复打扰。手动点自检才需要结果反馈。
-    if (!notify) return;
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        YTPShowNotice(msg);
-    });
-}
-
 void YTPProbeFetchExitInfo(void (^completion)(NSString *summary)) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
@@ -384,14 +308,6 @@ void YTPProbeFetchExitInfo(void (^completion)(NSString *summary)) {
             if (completion) {
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(text); });
             }
-        }
-    });
-}
-
-void YTPProbeSelfTestNow(void) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @autoreleasepool {
-            ytp_quick_self_test(YES);
         }
     });
 }
@@ -534,16 +450,9 @@ static void ytp_probe_step(int step) {
 void YTPProbeStart(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // ① 3 秒：先跑端到端自检，用真实 HTTPS 请求判定「这个代理到底通不通」。
-        //    用户反馈「设置了代理但不生效」时，这一条结论比任何日志都直接。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            @autoreleasepool {
-                ytp_quick_self_test(NO);
-            }
-        });
-
-        // ② 8 秒起：心跳 + 并发握手探测
+        // 8 秒起：心跳 + 并发握手探测。
+        // 真实 HTTPS 的连通性判定交给启动提示和设置页的「延迟与出口检测」，
+        // 这里不再重复跑一遍端到端自检。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(kYTPProbeTimes[0] * NSEC_PER_SEC)),
                        ytp_probe_queue(), ^{

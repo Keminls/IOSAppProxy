@@ -375,7 +375,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         [UIAlertController alertControllerWithTitle:@"日志等级"
                                             message:@"日志写入后立即落盘，日志量过大可能影响性能。\n"
                                                     @"「无」：不记录；「基本」：仅记录启动状态与异常；"
-                                                    @"「完整」：记录转发、镜像扫描与自检详情。"
+                                                    @"「完整」：记录转发、镜像扫描与检测详情。"
                                      preferredStyle:UIAlertControllerStyleActionSheet];
 
     NSArray<NSString *> *names  = @[ @"无（不记录）",
@@ -666,28 +666,6 @@ static const uint16_t kYTPTestTargetPort   = 443;
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
-- (void)selfTestTapped {
-    if (![YTProxyConfig shared].enabled) {
-        [self showAlertWithTitle:@"代理未启用" message:@"请先启用代理，再执行自检。"];
-        return;
-    }
-    // 自检不做任何假设，直接用当前已保存的配置，通过 NSURLSession 发真实请求。
-    self.testResult = @"正在进行端到端检测（真实 HTTPS，最长约 30 秒）…";
-    [self.tableView reloadData];
-
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        strongSelf.testResult = @"自检已启动，完整结果见日志（self: 开头的行）。\n"
-                                @"如长时间无结果，请先查看该结论，再调整协议或端口。";
-        [strongSelf.tableView reloadData];
-    });
-
-    YTPProbeSelfTestNow();
-}
-
 - (void)testTapped {
     if (self.testing) return;
     [self.view endEditing:YES];
@@ -940,7 +918,7 @@ static const uint16_t kYTPTestTargetPort   = 443;
         case YTPSectionSwitch:   return 2;
         case YTPSectionServer:   return 7;
         case YTPSectionAdvanced: return 5;
-        case YTPSectionDiagnose: return 6;
+        case YTPSectionDiagnose: return 5;
         default:                 return 0;
     }
 }
@@ -1108,14 +1086,10 @@ static const uint16_t kYTPTestTargetPort   = 443;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             }
         } else if (indexPath.row == 2) {
-            cell.textLabel.text = @"端到端检测（真实 HTTPS）";
-            cell.textLabel.textColor = self.view.tintColor;
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 3) {
             cell.textLabel.text = @"查看运行日志";
             cell.textLabel.textColor = self.view.tintColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 4) {
+        } else if (indexPath.row == 3) {
             cell.textLabel.text = @"清空日志";
             cell.textLabel.textColor = self.view.tintColor;
         } else {
@@ -1202,12 +1176,10 @@ static const uint16_t kYTPTestTargetPort   = 443;
         if (indexPath.row == 1) {
             [self testTapped];
         } else if (indexPath.row == 2) {
-            [self selfTestTapped];
-        } else if (indexPath.row == 3) {
             [self showLogTapped];
-        } else if (indexPath.row == 4) {
+        } else if (indexPath.row == 3) {
             [self clearLogTapped];
-        } else if (indexPath.row == 5) {
+        } else if (indexPath.row == 4) {
             [self resetTapped];
         }
     }

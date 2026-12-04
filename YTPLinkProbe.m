@@ -92,6 +92,48 @@ static void ytp_present_vc(id self, SEL _cmd, UIViewController *vc,
     if (gOrigPresent) gOrigPresent(self, _cmd, vc, animated, completion);
 }
 
+// X 的网页没走 openURL，也没触发 present 拦截，说明它用的是另一条页面组件路径。
+// 补两个观察点：WKWebView 的请求、SFSafariViewController 的显示。
+// 两者都在系统进程里取数据，进程内 dylib 看不到其网络流量，只记一行说明。
+static BOOL gPageProbeInstalled = NO;
+static id (*gOrigWKLoadRequest)(id, SEL, NSURLRequest *) = NULL;
+
+static id ytp_wk_loadRequest(id self, SEL _cmd, NSURLRequest *req) {
+    @autoreleasepool {
+        NSString *host = req.URL.host ?: @"";
+        if (host.length) {
+            YTPLogText(@"ext: WKWebView 加载 %@ → 页面由系统网络进程加载，不走本代理", host);
+        }
+    }
+    return gOrigWKLoadRequest ? gOrigWKLoadRequest(self, _cmd, req) : nil;
+}
+
+static void (*gOrigSafariAppear)(id, SEL, BOOL) = NULL;
+
+static void ytp_safari_appear(id self, SEL _cmd, BOOL animated) {
+    @autoreleasepool {
+        YTPLogText(@"ext: SFSafariViewController 已显示 → 系统浏览器组件（独立进程，不走本代理）");
+    }
+    if (gOrigSafariAppear) gOrigSafariAppear(self, _cmd, animated);
+}
+
+static void ytp_install_page_probe(void) {
+    if (gPageProbeInstalled) return;
+    @autoreleasepool {
+        // WebKit / SafariServices 可能是懒加载，装不上就等下两轮再试。
+        Class wk = objc_getClass("WKWebView");
+        Class sf = objc_getClass("SFSafariViewController");
+        if (wk) ytp_hook_instance(wk, @selector(loadRequest:),
+                                  (IMP)ytp_wk_loadRequest, (IMP *)&gOrigWKLoadRequest);
+        if (sf) ytp_hook_instance(sf, @selector(viewDidAppear:),
+                                  (IMP)ytp_safari_appear, (IMP *)&gOrigSafariAppear);
+        if (wk || sf) {
+            gPageProbeInstalled = YES;
+            YTPLogDebug("ext: 页面组件探针已安装（wk=%d safari=%d）", wk != nil, sf != nil);
+        }
+    }
+}
+
 #pragma mark - Install
 
 void YTPLinkProbeInstall(void) {
@@ -109,6 +151,13 @@ void YTPLinkProbeInstall(void) {
             ytp_hook_instance([UIViewController class],
                               @selector(presentViewController:animated:completion:),
                               (IMP)ytp_present_vc, (IMP *)&gOrigPresent);
+
+            ytp_install_page_probe();
+            // 这两个类可能晚于插件初始化才被加载，补两次机会。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ ytp_install_page_probe(); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ ytp_install_page_probe(); });
 
             YTPLogDebug("ext: 外链探针已安装（app=%d）", appClass != nil);
         }

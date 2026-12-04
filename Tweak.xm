@@ -79,7 +79,7 @@
 #define YTP_NOTICE_PROBE_HOST "cp.cloudflare.com"
 #define YTP_NOTICE_PROBE_PORT 443
 
-#define YTP_VERSION "2.3.7"
+#define YTP_VERSION "2.3.8"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000u

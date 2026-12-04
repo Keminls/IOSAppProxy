@@ -15,10 +15,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// 构造函数里调一次即可（内部自己延迟启动，只在本进程跑一轮）。
 FOUNDATION_EXPORT void YTPProbeStart(void);
 
-/// 立刻跑一次端到端自检（真实 HTTPS 请求，带各阶段耗时）。
-/// YTPProbeStart 会在启动 3 秒后自动调一次；设置界面也可以手动触发。
-FOUNDATION_EXPORT void YTPProbeSelfTestNow(void);
-
 /// 测速 + 出口信息：通过当前代理取一条纯文本 trace，回报
 /// 「出口 IP · 地区 · 节点 · 往返耗时」。
 ///

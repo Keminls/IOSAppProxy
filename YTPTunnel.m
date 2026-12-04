@@ -366,6 +366,79 @@ static BOOL ytp_resolve_ipv4(const char *host, struct in_addr *out) {
     return YES;
 }
 
+// 「测速」和「后台探测」其实是同一个动作的两件外衣：
+// 解析代理 → 建 TCP → 握手到目标。抽成一个核心，避免两份实现各修各的。
+typedef enum {
+    YTP_TEST_OK = 0,
+    YTP_TEST_EMPTY,
+    YTP_TEST_RESOLVE,
+    YTP_TEST_SOCKET,
+    YTP_TEST_TIMEOUT,
+    YTP_TEST_CONNECT,
+    YTP_TEST_HANDSHAKE,
+} ytp_test_code;
+
+static double ytp_test_once(const char *proxyHost, uint16_t proxyPort,
+                            NSInteger proxyType,
+                            const char *user, const char *pass,
+                            const char *targetHost, uint16_t targetPort,
+                            NSTimeInterval timeout,
+                            int *errnoOut, ytp_test_code *codeOut) {
+    if (codeOut)  *codeOut  = YTP_TEST_OK;
+    if (errnoOut) *errnoOut = 0;
+    if (!proxyHost || !proxyHost[0] || proxyPort == 0) {
+        if (codeOut) *codeOut = YTP_TEST_EMPTY;
+        return -1;
+    }
+
+    NSTimeInterval begin = [NSDate timeIntervalSinceReferenceDate];
+
+    if (codeOut) *codeOut = YTP_TEST_RESOLVE;
+    struct in_addr proxyAddr;
+    if (!ytp_resolve_ipv4(proxyHost, &proxyAddr)) return -1;
+
+    if (codeOut) *codeOut = YTP_TEST_SOCKET;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (errnoOut) *errnoOut = errno;
+        return -1;
+    }
+
+    struct timeval tv;
+    tv.tv_sec  = (time_t)MAX(1, (int)timeout);
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(proxyPort);
+    sa.sin_addr   = proxyAddr;
+
+    // 测试连接必须保持直连，不能被自己的 hook 再改写一次
+    YTPSetBypassHook(YES);
+    BOOL ok = ytp_timed_connect(fd, (struct sockaddr *)&sa, sizeof(sa), timeout);
+    int e  = errno;
+    YTPSetBypassHook(NO);
+
+    if (!ok) {
+        close(fd);
+        if (errnoOut) *errnoOut = e;
+        if (codeOut) *codeOut = (e == ETIMEDOUT) ? YTP_TEST_TIMEOUT : YTP_TEST_CONNECT;
+        return -1;
+    }
+
+    BOOL hs = YTPHandshakeC(fd, proxyType, targetHost, targetPort, user, pass);
+    close(fd);
+    if (!hs) {
+        if (codeOut) *codeOut = YTP_TEST_HANDSHAKE;
+        return -1;
+    }
+    if (codeOut) *codeOut = YTP_TEST_OK;
+    return ([NSDate timeIntervalSinceReferenceDate] - begin) * 1000.0;
+}
+
 static NSString *ytp_run_proxy_test_inner(NSString *proxyHost, uint16_t proxyPort,
                                           NSString *user, NSString *pass,
                                           NSInteger proxyType,
@@ -374,123 +447,61 @@ static NSString *ytp_run_proxy_test_inner(NSString *proxyHost, uint16_t proxyPor
     if (proxyHost.length == 0) return @"❌ 代理服务器地址为空";
     if (proxyPort == 0)        return @"❌ 代理端口号无效";
 
-    NSTimeInterval begin = [NSDate timeIntervalSinceReferenceDate];
-
-    struct in_addr proxyAddr;
-    if (!ytp_resolve_ipv4(proxyHost.UTF8String, &proxyAddr)) {
-        return [NSString stringWithFormat:@"❌ 无法解析代理地址 %@", proxyHost];
-    }
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return [NSString stringWithFormat:@"❌ 创建套接字失败：%s", strerror(errno)];
-    }
-
-    struct timeval tv;
-    tv.tv_sec  = (time_t)MAX(1, (int)timeout);
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port   = htons(proxyPort);
-    sa.sin_addr   = proxyAddr;
-
-    // 这条连接是「测试用」的，必须保持直连，不能被自己的 hook 再改写一次
-    YTPSetBypassHook(YES);
-    BOOL ok = ytp_timed_connect(fd, (struct sockaddr *)&sa, sizeof(sa), timeout);
-    int e  = errno;
-    YTPSetBypassHook(NO);
-
-    if (!ok) {
-        close(fd);
-        if (e == ETIMEDOUT) {
+    int eno = 0;
+    ytp_test_code code = YTP_TEST_OK;
+    double cost = ytp_test_once(proxyHost.UTF8String, proxyPort, proxyType,
+                                user.UTF8String, pass.UTF8String,
+                                targetHost.UTF8String, targetPort, timeout,
+                                &eno, &code);
+    switch (code) {
+        case YTP_TEST_RESOLVE:
+            return [NSString stringWithFormat:@"❌ 无法解析代理地址 %@", proxyHost];
+        case YTP_TEST_SOCKET:
+            return [NSString stringWithFormat:@"❌ 创建套接字失败：%s", strerror(eno)];
+        case YTP_TEST_TIMEOUT:
             return [NSString stringWithFormat:@"❌ 连接 %@:%u 超时（%.0f 秒）\n请确认设备与代理处于同一网段，且代理允许局域网接入",
                     proxyHost, (unsigned int)proxyPort, timeout];
-        }
-        return [NSString stringWithFormat:@"❌ 无法连接 %@:%u（%s）\n请确认设备与代理处于同一网段，且代理允许局域网接入",
-                proxyHost, (unsigned int)proxyPort, strerror(e)];
+        case YTP_TEST_CONNECT:
+            return [NSString stringWithFormat:@"❌ 无法连接 %@:%u（%s）\n请确认设备与代理处于同一网段，且代理允许局域网接入",
+                    proxyHost, (unsigned int)proxyPort, strerror(eno)];
+        case YTP_TEST_HANDSHAKE:
+            return [NSString stringWithFormat:@"❌ 已连接 %@:%u，但 %@ 握手或认证失败\n请确认端口对应的协议及账号密码是否正确",
+                    proxyHost, (unsigned int)proxyPort,
+                    proxyType == YTPProxyTypeHTTP ? @"HTTP 代理" : @"SOCKS5"];
+        default:
+            break;
     }
-
-    BOOL handshakeOK = YTPHandshakeC(fd, proxyType, targetHost.UTF8String, targetPort,
-                                     user.UTF8String, pass.UTF8String);
-    if (!handshakeOK) {
-        close(fd);
-        return [NSString stringWithFormat:@"❌ 已连接 %@:%u，但 %@ 握手或认证失败\n请确认端口对应的协议及账号密码是否正确",
-                proxyHost, (unsigned int)proxyPort,
-                proxyType == YTPProxyTypeHTTP ? @"HTTP 代理" : @"SOCKS5"];
-    }
-
-    close(fd);
-    NSTimeInterval cost = ([NSDate timeIntervalSinceReferenceDate] - begin) * 1000.0;
     return [NSString stringWithFormat:@"✅ 代理可用，延迟 %.0f ms（%@ 经 %@:%u 访问 %@:%u）",
             cost, proxyType == YTPProxyTypeHTTP ? @"HTTP" : @"SOCKS5",
             proxyHost, (unsigned int)proxyPort, targetHost, (unsigned int)targetPort];
 }
 
-// ---- 并发探测用的单次版本 ----
-// 「卡住 → 突然全通 → 又卡」这种曲线，最可能的解释是**隧道建立被串行化**：
-// 一批连接排在同一条握手上，等它通了整批一起放行。要证实这点，就得同时发
-// 多条探测，看是「全部一样快」还是「一条卡 10 秒、其余几百毫秒」。
-// 所以这里只做一件事：建连 + 握手，返回毫秒，失败返回 -1。
+// 并发探测用的单次版本：同一套核心，只把结果翻成毫秒 + 简短原因。
+// 「卡住 → 突然全通 → 又卡」通常是隧道建立被串行化，所以要同时发多条看分布。
 double YTPProbeOnce(const char *proxyHost, uint16_t proxyPort,
                     NSInteger proxyType,
                     const char *targetHost, uint16_t targetPort,
                     NSTimeInterval timeout,
                     char *errOut, size_t errCap) {
     if (errOut && errCap) errOut[0] = '\0';
-    if (!proxyHost || !proxyHost[0] || proxyPort == 0) {
-        if (errOut) snprintf(errOut, errCap, "proxy empty");
-        return -1;
+    int eno = 0;
+    ytp_test_code code = YTP_TEST_OK;
+    double ms = ytp_test_once(proxyHost, proxyPort, proxyType, NULL, NULL,
+                              targetHost, targetPort, timeout, &eno, &code);
+    if (code == YTP_TEST_OK) return ms;
+
+    if (errOut && errCap) {
+        switch (code) {
+            case YTP_TEST_EMPTY:     snprintf(errOut, errCap, "proxy empty"); break;
+            case YTP_TEST_RESOLVE:   snprintf(errOut, errCap, "resolve proxy failed"); break;
+            case YTP_TEST_SOCKET:    snprintf(errOut, errCap, "socket(%s)", strerror(eno)); break;
+            case YTP_TEST_TIMEOUT:   snprintf(errOut, errCap, "connect timeout"); break;
+            case YTP_TEST_CONNECT:   snprintf(errOut, errCap, "connect %s", strerror(eno)); break;
+            case YTP_TEST_HANDSHAKE: snprintf(errOut, errCap, "handshake failed"); break;
+            default: break;
+        }
     }
-
-    NSTimeInterval begin = [NSDate timeIntervalSinceReferenceDate];
-
-    struct in_addr proxyAddr;
-    if (!ytp_resolve_ipv4(proxyHost, &proxyAddr)) {
-        if (errOut) snprintf(errOut, errCap, "resolve proxy failed");
-        return -1;
-    }
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        if (errOut) snprintf(errOut, errCap, "socket(%s)", strerror(errno));
-        return -1;
-    }
-
-    struct timeval tv;
-    tv.tv_sec  = (time_t)MAX(1, (int)timeout);
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port   = htons(proxyPort);
-    sa.sin_addr   = proxyAddr;
-
-    YTPSetBypassHook(YES);
-    BOOL ok = ytp_timed_connect(fd, (struct sockaddr *)&sa, sizeof(sa), timeout);
-    int e  = errno;
-    YTPSetBypassHook(NO);
-
-    if (!ok) {
-        close(fd);
-        if (errOut) snprintf(errOut, errCap, "connect %s", e == ETIMEDOUT ? "timeout" : strerror(e));
-        return -1;
-    }
-
-    BOOL hs = YTPHandshakeC(fd, proxyType, targetHost, targetPort, NULL, NULL);
-    close(fd);
-    if (!hs) {
-        if (errOut) snprintf(errOut, errCap, "handshake failed");
-        return -1;
-    }
-
-    return ([NSDate timeIntervalSinceReferenceDate] - begin) * 1000.0;
+    return -1;
 }
 
 // 外层只负责把开始和结果写进日志。
