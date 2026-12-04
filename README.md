@@ -340,9 +340,9 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
 
 ## 更新记录
 
-### v2.2.3
+### v2.2.3 / v2.2.4
 
-内部优化，**行为不变**，只是让插件更轻、更省：
+内部优化，**行为不变**，让插件更省：
 
 - **配置快照热路径零锁**：`YTPHookConfigSnapshot` 原来每条 `connect` / `sendto` /
   `getaddrinfo` 都进 mutex 复制 500 字节结构体。改成「发布序号 + 线程本地缓存」，
@@ -350,8 +350,10 @@ log stream --predicate 'eventMessage CONTAINS "IOSAppProxy"' --level debug
   序号递增，各线程下次读自动刷新。
 - **读日志只取尾部**：日志页原来把整份日志（上限 512KB）全读进内存再截末 64KB，
   改成 `NSFileHandle` 直接 seek 到尾部只读需要的字节，打开日志页不再白读 8 倍数据。
-- **编译改 `-Os`**：体积优先，这个 tweak 以字符串 / 结构体处理为主，
-  不是计算密集，热路径无感。
+- **关于体积**：实测 `-Os`（无论写在 `*_CFLAGS` 还是 `OPTIMFLAGS`）都会被 Theos
+  的 `tweak.mk` 固定追加的 `-O2` 覆盖，对产物无影响，已撤回。当前 dylib 约 272 KB，
+  其中机器码 `__text` 仅约 105 KB，其余是 ObjC 元数据与段对齐 —— 在保留完整
+  设置界面的前提下，这已是合理体积，编译器选项压不动。
 
 ### v2.2.2
 

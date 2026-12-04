@@ -25,10 +25,9 @@ IOSAppProxy_FILES = Tweak.xm \
                     YTPGestureController.m \
                     YTProxySettingsViewController.m
 
-# 体积优先：这个 tweak 以字符串 / 结构体处理为主，不是计算密集，
-# -Os 相比默认 -O2 热路径无感。必须用 OPTIMFLAGS —— Theos 的 common.mk
-# 会在后面追加自己的优化等级，写在 IOSAppProxy_CFLAGS 里的 -Os 会被覆盖。
-OPTIMFLAGS = -Os
+# 优化等级：Theos 的 tweak.mk 会固定追加 -O2，实测 OPTIMFLAGS=-Os /
+# IOSAppProxy_CFLAGS 里的 -Os 都被覆盖，对最终体积无影响，故不在此设置。
+# __text 约 105KB，文件 272KB 的大头是 ObjC 元数据与段对齐，非编译器选项可调。
 
 IOSAppProxy_CFLAGS = -fobjc-arc \
                      -I. \
